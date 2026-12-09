@@ -72,15 +72,14 @@ def train(args):
         "hidden_sizes": HIDDEN_SIZES,
         "episode_horizon": DEFAULT_EPISODE_HORIZON, "training_start": "natural_reset",
         "her_stage_definitions": HER_STAGE_DEFINITIONS,
-        "her_schedule": "Generate through the configured real episode, inclusive, using a fixed path retention "
-                        "probability. Sample uniformly through that episode, then use proportional PER "
-                        "over all stored transitions.",
+        "her_schedule": "Generate through the configured real episode, inclusive, using a fixed path retention probability.",
+        "replay_mode": "per",
         "her_retention": "Limit verified HER by its fraction of occupied transition slots. Only a new "
                          "verified HER path or a real confirmed grasp can evict the oldest HER path, as a whole.",
     })
     save_checkpoint(args.out / "initial.pt", agent, 0, 0)
     print(f"DDPG on {torch.cuda.get_device_name(device)} ({device}); saving to {args.out}", flush=True)
-    steps = episodes = updates = per_updates = her_draws = total_her_draws = her_transitions = 0
+    steps = episodes = updates = her_draws = total_her_draws = her_transitions = 0
     natural = dict.fromkeys(("reached", "contacted", "grasped", "lifted", "placed"), 0)
     counts = dict.fromkeys(HER_METRICS, 0)
     stages = list(HER_STAGE_DEFINITIONS)
@@ -97,8 +96,7 @@ def train(args):
             start_time = last_frame = time.monotonic()
             while steps < args.steps:
                 # The donor must contain every step from reset for all eligible episodes.
-                use_per = episodes + 1 > args.her_generation_episodes
-                keep = args.her_keep_probability if args.synthetic and not use_per else 0.0
+                keep = args.her_keep_probability if args.synthetic and episodes < args.her_generation_episodes else 0.0
                 if keep > 0:
                     before = scene.episode[-1][2] if scene.episode else donor_frame(env, scene.obs)
                 state = encode(scene.obs, head_geometry=args.head_geometry)
@@ -128,14 +126,9 @@ def train(args):
                                      keep_probability=keep, admit_path=replay.add_hindsight_path)
                     her_transitions += sum(map(len, paths))
                 if len(replay) >= args.batch_size:
-                    if use_per:
-                        batch, sampled_her, indices, weights = replay.sample_prioritized(args.batch_size, args.per_beta, device)
-                        actor_loss, critic_loss, td_errors = agent.update_with_td_errors(batch, weights)
-                        replay.update_priorities(indices, td_errors)
-                        per_updates += 1
-                    else:
-                        batch, sampled_her = replay.sample(args.batch_size, device)
-                        actor_loss, critic_loss = agent.update(batch)
+                    batch, sampled_her, indices, weights = replay.sample_prioritized(args.batch_size, args.per_beta, device)
+                    actor_loss, critic_loss, td_errors = agent.update_with_td_errors(batch, weights)
+                    replay.update_priorities(indices, td_errors)
                     if not math.isfinite(actor_loss) or not math.isfinite(critic_loss):
                         raise FloatingPointError(f"Nonfinite DDPG loss at step {steps}")
                     her_draws += sampled_her
@@ -151,7 +144,7 @@ def train(args):
                            "episode_return": episode_return, "timeout": bool(info["timeout"]),
                            "natural_totals": natural, "updates": updates, "actor_loss": actor_loss, "critic_loss": critic_loss,
                            "her_keep_probability": keep, "her_draws_this_episode": her_draws,
-                           "replay_mode": "per" if use_per else "uniform", "per_updates": per_updates,
+                           "replay_mode": "per", "per_updates": updates,
                            "replay": replay_composition(replay), "her_replay_quota_skipped": counts["her_replay_quota_skipped"],
                            "total_her_draws": total_her_draws, "her_replay_stages": milestones,
                            "her_transitions_added": her_transitions, "elapsed_s": round(time.monotonic() - start_time, 2)}
@@ -170,7 +163,7 @@ def train(args):
         save_checkpoint(args.out / "final.pt", agent, steps, episodes)
         write_json(args.out / "status.json", {"status": "complete", "steps": steps, "episodes": episodes, "updates": updates,
                    "natural_totals": natural, "her_transitions_added": her_transitions, "total_her_draws": total_her_draws,
-                   "per_updates": per_updates, "replay": replay_composition(replay),
+                   "per_updates": updates, "replay": replay_composition(replay),
                    "her_replay_quota_skipped": counts["her_replay_quota_skipped"]})
     except BaseException as exc:
         write_json(args.out / "status.json", {"status": "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed",
@@ -194,7 +187,7 @@ def main(argv=None):
     parser.add_argument("--buffer-size", type=int, default=100000)
     parser.add_argument("--max-her-fraction", type=float, default=DEFAULT_MAX_HER_FRACTION,
                         help="Maximum fraction of currently stored transitions that may be synthetic (default: %(default)s).")
-    parser.add_argument("--per-alpha", type=float, default=0.6, help="Exponent on absolute TD error after the HER cutoff.")
+    parser.add_argument("--per-alpha", type=float, default=0.6, help="Priority exponent for all DDPG replay updates.")
     parser.add_argument("--per-beta", type=float, default=0.4, help="Fixed exponent for PER importance weights.")
     parser.add_argument("--per-epsilon", type=float, default=1e-6, help="Positive offset added to absolute TD error.")
     parser.add_argument("--actor-lr", type=float, default=3e-4)
