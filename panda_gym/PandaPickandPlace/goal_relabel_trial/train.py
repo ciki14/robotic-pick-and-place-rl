@@ -100,7 +100,7 @@ HER_REJECTION_REASONS = ("sweep_collision", "close_collision", "carry_collision"
 
 HER_METRICS = ("her_source_episodes", "her_sources_with_output", "her_sources_without_output", "her_trajectories",
                "her_anneal_skipped_episodes",
-               "her_eligible_trajectories", "her_schedule_skipped",
+               "her_eligible_trajectories", "her_schedule_skipped", "her_replay_quota_skipped",
                "fake_grasp", "fake_place", "fake_grasp_success", "fake_place_success", "fake_timeouts",
                "fake_collisions", "fake_sweep_collisions", "fake_close_collisions", "fake_carry_collisions",
                "her_grasp_without_place", *(f"her_rejected_{reason}" for reason in HER_REJECTION_REASONS),
@@ -290,8 +290,9 @@ def her_keep_probability(episode_number, anneal_episodes, max_probability=HER_MA
     return float(max_probability * 0.5 * (1.0 + np.cos(np.pi * progress)))
 
 def record_hindsight(hindsight, items, counts, diagnostics=None, *, keep_probability=1.0,
-                     selection_rng=None, skipped_paths=None, bounded_actions=False):
-    """Keep whole verified candidates and account for geometry and schedule rejections."""
+                     selection_rng=None, skipped_paths=None, bounded_actions=False,
+                     admit_path=None, quota_skipped_paths=None):
+    """Count milestones only after a whole verified path passes scheduling and admission."""
     if diagnostics is None:
         diagnostics = {}
     paths = list(_accepted_hindsight(items, diagnostics, bounded_actions=bounded_actions))
@@ -306,6 +307,11 @@ def record_hindsight(hindsight, items, counts, diagnostics=None, *, keep_probabi
             counts["her_schedule_skipped"] += 1
             if skipped_paths is not None:
                 skipped_paths.append(path)
+            continue
+        if admit_path is not None and not admit_path(path):
+            counts["her_replay_quota_skipped"] += 1
+            if quota_skipped_paths is not None:
+                quota_skipped_paths.append(path)
             continue
         selected.append(path)
         stage_steps = hindsight_stage_steps(path)
@@ -322,13 +328,16 @@ def record_hindsight(hindsight, items, counts, diagnostics=None, *, keep_probabi
     hindsight.extend(selected)
     return [t for path in selected for t in path]
 
-def hindsight_episode_report(scene, items, diagnostics=None, *, skipped_paths=()):
+def hindsight_episode_report(scene, items, diagnostics=None, *, skipped_paths=(), quota_skipped_paths=()):
     """Report accepted trajectories in world XYZ metres and rejected candidate counts for one source."""
     source = scene.episode[0][0]
     trajectories = []
     rejected = {reason: (diagnostics or {}).get(reason, 0) for reason in HER_REJECTION_REASONS}
     kept = list(_accepted_hindsight(items, rejected))
-    for index, path in enumerate([*kept, *skipped_paths]):
+    outcomes = [(path, "admitted") for path in kept]
+    outcomes.extend((path, "schedule") for path in skipped_paths)
+    outcomes.extend((path, "buffer_quota") for path in quota_skipped_paths)
+    for path, admission in outcomes:
         first, last = path[0].obs, path[-1]
         stage_steps = hindsight_stage_steps(path)
         grasp_step = next(i for i, t in enumerate(path) if _confirmed_grasp(t))
@@ -337,7 +346,7 @@ def hindsight_episode_report(scene, items, diagnostics=None, *, skipped_paths=()
                         if t.obs["holding"][0] and t.next_obs["holding"][0]]
         trajectories.append({
             "transitions": len(path),
-            "used_for_training": index < len(kept),
+            "used_for_training": admission == "admitted", "admission": admission,
             "stage_steps": stage_steps,
             "initial_hand_xyz": first["observation"][:3].tolist(),
             "initial_box_xyz": first["achieved_goal"].tolist(), "goal_xyz": first["desired_goal"].tolist(),
@@ -356,9 +365,11 @@ def hindsight_episode_report(scene, items, diagnostics=None, *, skipped_paths=()
             "source_initial_hand_xyz": source["observation"][:3].tolist(),
             "source_initial_box_xyz": source["achieved_goal"].tolist(), "source_goal_xyz": source["desired_goal"].tolist(),
             "generated": bool(trajectories), "training_trajectories": len(kept), "schedule_skipped": len(skipped_paths),
+            "replay_quota_skipped": len(quota_skipped_paths),
             "trajectories": trajectories, "rejected_candidates": rejected}
 
-def finish_hindsight(scene, completed, args, hindsight, counts, log, *, episode_number, keep_probability=None):
+def finish_hindsight(scene, completed, args, hindsight, counts, log, *, episode_number,
+                     keep_probability=None, admit_path=None):
     keep = keep_probability
     if keep is None:
         keep = her_keep_probability(episode_number, args.her_anneal_episodes,
@@ -370,7 +381,7 @@ def finish_hindsight(scene, completed, args, hindsight, counts, log, *, episode_
                       "keep_probability": keep, "source_steps": scene.env.episode_steps, "generation_attempted": False,
                       "start_step": scene.episode_start_step, "source_initial_hand_xyz": scene.initial_hand.tolist(),
                       "source_initial_box_xyz": scene.initial_cube.tolist(), "source_goal_xyz": scene.initial_goal.tolist(),
-                      "generated": False, "training_trajectories": 0, "schedule_skipped": 0,
+                      "generated": False, "training_trajectories": 0, "schedule_skipped": 0, "replay_quota_skipped": 0,
                       "trajectories": [], "rejected_candidates": dict.fromkeys(HER_REJECTION_REASONS, 0)}
             log.write(json.dumps(report, allow_nan=False) + "\n")
         return
@@ -381,12 +392,12 @@ def finish_hindsight(scene, completed, args, hindsight, counts, log, *, episode_
                      bounded_actions=True, diagnostics=diagnostics)
     if not items and not diagnostics:
         diagnostics["no_candidate"] = 1
-    skipped = []
+    skipped, over_quota = [], []
     selected = record_hindsight(hindsight, items, counts, diagnostics, bounded_actions=True,
                                 keep_probability=keep, selection_rng=np.random.default_rng(selection_seed),
-                                skipped_paths=skipped)
+                                skipped_paths=skipped, admit_path=admit_path, quota_skipped_paths=over_quota)
     if log is not None:
-        report = hindsight_episode_report(scene, selected, diagnostics, skipped_paths=skipped)
+        report = hindsight_episode_report(scene, selected, diagnostics, skipped_paths=skipped, quota_skipped_paths=over_quota)
         report["completed_at_policy_step"] = completed
         report["episode_number"] = episode_number
         report["keep_probability"] = keep
