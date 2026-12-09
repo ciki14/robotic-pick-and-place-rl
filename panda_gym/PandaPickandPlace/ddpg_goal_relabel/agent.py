@@ -8,12 +8,15 @@ from torch import nn
 from torch.nn import functional as F
 
 from goal_relabel_trial.action_bounds import action_bounds
+from goal_relabel_trial.relative_geometry import HEAD_GEOMETRY_DIMS
 from goal_relabel_trial.train import ACTION_DIM, ARM_INIT_GAIN, HIDDEN_SIZES, NEUTRAL_MARGIN, STATE_DIM, SpatialInputs
 
 
 class Actor(nn.Module):
-    def __init__(self):
+    def __init__(self, head_geometry="none"):
         super().__init__()
+        self.head_geometry = head_geometry
+        self.encoded_dim = STATE_DIM + HEAD_GEOMETRY_DIMS[head_geometry]
         first, second, third = HIDDEN_SIZES
         self.spatial_inputs = SpatialInputs(STATE_DIM, "task")
         self.fc1 = nn.Linear(STATE_DIM, first)
@@ -22,7 +25,7 @@ class Actor(nn.Module):
         self.norm1 = nn.LayerNorm(first)
         self.norm2 = nn.LayerNorm(second)
         self.norm3 = nn.LayerNorm(third)
-        self.fc4 = nn.Linear(third, ACTION_DIM)
+        self.fc4 = nn.Linear(third + HEAD_GEOMETRY_DIMS[head_geometry], ACTION_DIM)
         for layer in (self.fc1, self.fc2, self.fc3, self.fc4):
             nn.init.kaiming_uniform_(layer.weight)
             nn.init.zeros_(layer.bias)
@@ -30,9 +33,13 @@ class Actor(nn.Module):
             self.fc4.weight[:3].mul_(ARM_INIT_GAIN)
 
     def forward(self, state, noise=None):
-        x = F.leaky_relu(self.norm1(self.fc1(self.spatial_inputs(state))))
+        if state.shape[-1] != self.encoded_dim:
+            raise ValueError(f"Expected {self.encoded_dim} encoded inputs for head_geometry={self.head_geometry}")
+        x = F.leaky_relu(self.norm1(self.fc1(self.spatial_inputs(state[..., :STATE_DIM]))))
         x = F.leaky_relu(self.norm2(self.fc2(x)))
         x = F.leaky_relu(self.norm3(self.fc3(x)))
+        if self.head_geometry != "none":
+            x = torch.cat((x, state[..., STATE_DIM:]), dim=-1)
         command = torch.tanh(self.fc4(x))
         low, high = action_bounds(state)
         span = high - low
@@ -41,6 +48,15 @@ class Actor(nn.Module):
         if noise is not None:
             target = target + 0.5 * span * noise
         return target.clamp(low, high)
+
+
+def load_actor(path, device="cpu"):
+    checkpoint = torch.load(path, map_location=device, weights_only=True)
+    if checkpoint.get("algorithm") != "DDPG":
+        raise ValueError(f"Expected a DDPG checkpoint in {path}")
+    actor = Actor(head_geometry=checkpoint.get("head_geometry", "none")).to(device)
+    actor.load_state_dict(checkpoint["actor"])
+    return actor.eval()
 
 
 class Critic(nn.Module):
@@ -59,7 +75,7 @@ class Critic(nn.Module):
         nn.init.zeros_(self.fc4.bias)
 
     def forward(self, state, action):
-        x = torch.cat((self.spatial_inputs(state), action), dim=-1)
+        x = torch.cat((self.spatial_inputs(state[..., :STATE_DIM]), action), dim=-1)
         x = F.relu(self.fc1(x))
         x = F.relu(self.fc2(x))
         x = F.relu(self.fc3(x))
@@ -85,11 +101,11 @@ class OUNoise:
 
 
 class DDPG:
-    def __init__(self, device, actor_lr, critic_lr, gamma, tau):
+    def __init__(self, device, actor_lr, critic_lr, gamma, tau, *, head_geometry="none"):
         self.device = torch.device(device)
         self.gamma = gamma
         self.tau = tau
-        self.actor = Actor().to(self.device)
+        self.actor = Actor(head_geometry=head_geometry).to(self.device)
         self.critic = Critic().to(self.device)
         self.target_actor = deepcopy(self.actor).eval().requires_grad_(False)
         self.target_critic = deepcopy(self.critic).eval().requires_grad_(False)
@@ -104,18 +120,25 @@ class DDPG:
         return self.actor(state, noise).cpu().numpy()
 
     def update(self, batch):
+        actor_loss, critic_loss, _ = self.update_with_td_errors(batch)
+        return actor_loss, critic_loss
+
+    def update_with_td_errors(self, batch, importance_weights=None):
+        """Return pre-update absolute TD errors for refreshing replay priorities."""
         states, actions, rewards, next_states, terminals = batch
         with torch.no_grad():
             next_q = self.target_critic(next_states, self.target_actor(next_states))
             targets = rewards + self.gamma * (~terminals.bool()) * next_q
 
-        critic_loss = F.mse_loss(self.critic(states, actions), targets)
+        td_errors = targets - self.critic(states, actions)
+        weights = 1.0 if importance_weights is None else importance_weights
+        critic_loss = (weights * td_errors.square()).mean()
         self.critic_optimizer.zero_grad(set_to_none=True)
         critic_loss.backward()
         self.critic_optimizer.step()
 
         self.critic.requires_grad_(False)
-        actor_loss = -self.critic(states, self.actor(states)).mean()
+        actor_loss = -(weights * self.critic(states, self.actor(states))).mean()
         self.actor_optimizer.zero_grad(set_to_none=True)
         actor_loss.backward()
         self.actor_optimizer.step()
@@ -125,4 +148,4 @@ class DDPG:
             for online, target in ((self.actor, self.target_actor), (self.critic, self.target_critic)):
                 for source_param, target_param in zip(online.parameters(), target.parameters()):
                     target_param.lerp_(source_param, self.tau)
-        return actor_loss.item(), critic_loss.item()
+        return actor_loss.item(), critic_loss.item(), td_errors.detach().abs()

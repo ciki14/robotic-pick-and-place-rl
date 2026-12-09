@@ -32,12 +32,14 @@ if __package__:
     from .action_bounds import (ARM_STEP_METERS, GRIPPER_STEP_METERS, HER_BOUND_ROUNDOFF, MAX_APERTURE, WORKSPACE_HIGH,
                                 WORKSPACE_LOW, action_bounds, bounds_numpy)
     from .episode_clock import DEFAULT_EPISODE_HORIZON, episode_progress
+    from .relative_geometry import HEAD_GEOMETRY_DIMS, relative_head_features
     from .reward_rules import DEFAULT_WEIGHTS, RewardWeights
     from .synthetic import GOAL_RADIUS, generate
 else:
     from action_bounds import (ARM_STEP_METERS, GRIPPER_STEP_METERS, HER_BOUND_ROUNDOFF, MAX_APERTURE, WORKSPACE_HIGH,
                                WORKSPACE_LOW, action_bounds, bounds_numpy)
     from episode_clock import DEFAULT_EPISODE_HORIZON, episode_progress
+    from relative_geometry import HEAD_GEOMETRY_DIMS, relative_head_features
     from reward_rules import DEFAULT_WEIGHTS, RewardWeights
     from synthetic import GOAL_RADIUS, generate
 
@@ -122,7 +124,7 @@ class SpatialInputs(nn.Module):
     def forward(self, state):
         return state if self.multiplier is None else state * self.multiplier
 
-def encode(obs, mode=None, state_dim=None):
+def encode(obs, mode=None, state_dim=None, *, head_geometry="none"):
     """Encode the measured grasp state. Explicit mode arguments reproduce historical checkpoint inputs."""
     if mode is None:
         held = np.asarray(obs["holding"])
@@ -133,6 +135,8 @@ def encode(obs, mode=None, state_dim=None):
         physical = 0.1 * np.concatenate((obs["observation"], obs["desired_goal"]))
         original = np.concatenate((physical, held)).astype(np.float32)
     else:
+        if head_geometry != "none":
+            raise ValueError("Historical observation layouts do not include action-head geometry.")
         state_dim = CLOCK_STATE_DIM if state_dim is None else state_dim
         original = (0.1 * np.concatenate((obs["observation"], obs["desired_goal"],
                                            (mode == PICK, mode == PLACE)))).astype(np.float32)
@@ -149,7 +153,10 @@ def encode(obs, mode=None, state_dim=None):
         progress = np.asarray(obs["episode_progress"], dtype=np.float32)
         if progress.shape != (1,) or not 0.0 <= progress[0] <= 1.0:
             raise ValueError("episode_progress must contain one finite value between 0 and 1.")
-        return np.concatenate((original, size, progress))
+        base = np.concatenate((original, size, progress))
+        if head_geometry == "none":
+            return base
+        return np.concatenate((base, relative_head_features(obs, head_geometry)))
     cube = np.asarray(obs["achieved_goal"], dtype=np.float32)
     to_cube = (cube - obs["observation"][:3]) / ARM_STEP_METERS
     to_goal = (obs["desired_goal"] - cube) / ARM_STEP_METERS
@@ -351,9 +358,11 @@ def hindsight_episode_report(scene, items, diagnostics=None, *, skipped_paths=()
             "generated": bool(trajectories), "training_trajectories": len(kept), "schedule_skipped": len(skipped_paths),
             "trajectories": trajectories, "rejected_candidates": rejected}
 
-def finish_hindsight(scene, completed, args, hindsight, counts, log, *, episode_number):
-    keep = her_keep_probability(episode_number, args.her_anneal_episodes,
-                                getattr(args, "her_max_probability", HER_MAX_PROBABILITY))
+def finish_hindsight(scene, completed, args, hindsight, counts, log, *, episode_number, keep_probability=None):
+    keep = keep_probability
+    if keep is None:
+        keep = her_keep_probability(episode_number, args.her_anneal_episodes,
+                                    getattr(args, "her_max_probability", HER_MAX_PROBABILITY))
     if keep == 0:
         counts["her_anneal_skipped_episodes"] += 1
         if log is not None:
@@ -384,20 +393,20 @@ def finish_hindsight(scene, completed, args, hindsight, counts, log, *, episode_
         report["generation_attempted"] = True
         log.write(json.dumps(report, allow_nan=False) + "\n")
 
-def encode_hindsight(hindsight, device, *, bounded_actions=False):
+def encode_hindsight(hindsight, device, *, bounded_actions=False, head_geometry="none"):
     """Encode complete verified candidates with their own rewards, terminals and trace boundaries."""
     states, next_states, actions, rewards = [], [], [], []
     physical_poses = []
     terminals, boundaries = [], []
     for episode in (path for donor in hindsight for path in _accepted_hindsight(donor, bounded_actions=bounded_actions)):
         for i, item in enumerate(episode):
-            state = encode(item.obs)
+            state = encode(item.obs, head_geometry=head_geometry)
             if i and (item.episode_step != episode[i - 1].episode_step + 1
                       or not np.array_equal(next_states[-1], state)):
                 boundaries[-1] = True
             terminal = item.timed_out or item.event in ("place", "timeout")
             states.append(state)
-            next_states.append(encode(item.next_obs))
+            next_states.append(encode(item.next_obs, head_geometry=head_geometry))
             actions.append(item.action)
             if bounded_actions:
                 physical_poses.append(item.obs["observation"])
@@ -408,7 +417,8 @@ def encode_hindsight(hindsight, device, *, bounded_actions=False):
     def tensor(column, dtype, *trailing_shape):
         return torch.as_tensor(np.asarray(column), dtype=dtype, device=device).reshape(len(states), 1, *trailing_shape)
 
-    rollout = (tensor(states, torch.float32, STATE_DIM), tensor(next_states, torch.float32, STATE_DIM),
+    encoded_dim = STATE_DIM + HEAD_GEOMETRY_DIMS[head_geometry]
+    rollout = (tensor(states, torch.float32, encoded_dim), tensor(next_states, torch.float32, encoded_dim),
                tensor(rewards, torch.float32), tensor(terminals, torch.bool),
                tensor(boundaries, torch.bool))
     commands = tensor(actions, torch.float32, ACTION_DIM)

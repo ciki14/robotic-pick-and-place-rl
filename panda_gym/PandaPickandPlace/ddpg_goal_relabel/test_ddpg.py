@@ -1,6 +1,9 @@
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -8,8 +11,9 @@ import torch
 TASK_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TASK_DIR))
 
-from ddpg_goal_relabel.agent import DDPG
+from ddpg_goal_relabel.agent import Actor, DDPG, load_actor
 from ddpg_goal_relabel.replay import ReplayBuffer
+from ddpg_goal_relabel.train import main
 from goal_relabel_trial.action_bounds import action_bounds
 from goal_relabel_trial.synthetic import SyntheticTransition
 from goal_relabel_trial.train import ACTION_DIM, STATE_DIM
@@ -21,6 +25,7 @@ def grasp_path(last_event):
         robot[2] = robot[9] = 0.02
         robot[6] = width
         return {"observation": robot, "object_size": np.full(3, .04, dtype=np.float32),
+                "gripper_quat": np.array([0., 0., 0., 1.]),
                 "desired_goal": np.array([0., 0., .02], dtype=np.float32), "achieved_goal": robot[7:10].copy(),
                 "holding": np.array([step > 0]), "episode_progress": np.array([step / 100], dtype=np.float32)}
 
@@ -32,18 +37,18 @@ def grasp_path(last_event):
 
 
 class ReplayTests(unittest.TestCase):
-    def test_only_task_terminals_stop_bootstrapping_and_cutoff_samples_only_real(self):
+    def test_only_task_terminals_stop_bootstrapping_and_uniform_replay_is_reproducible(self):
         def replay():
             buf = ReplayBuffer(8, np.random.default_rng(42))
             state = np.zeros(STATE_DIM, dtype=np.float32)
             buf.add_real(state, np.zeros(ACTION_DIM), -7., state, True)
             for event in ("place", "timeout"):
-                self.assertEqual(buf.add_hindsight([grasp_path(event)], 1.), 2)
+                self.assertEqual(buf.add_hindsight([grasp_path(event)]), 2)
             return buf
 
         buf = replay()
-        batch, her_count = buf.sample(128, 1., "cpu")
-        repeated, repeated_count = replay().sample(128, 1., "cpu")
+        batch, her_count = buf.sample(128, "cpu")
+        repeated, repeated_count = replay().sample(128, "cpu")
         self.assertEqual(her_count, repeated_count)
         for column, duplicate in zip(batch, repeated):
             torch.testing.assert_close(column, duplicate)
@@ -52,22 +57,74 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(her_count, int((rewards != -7.).sum()))
         torch.testing.assert_close(terminals, rewards != 10.)
 
-        batch, her_count = buf.sample(128, 0., "cpu")
-        self.assertEqual(her_count, 0)
-        self.assertTrue((batch[2] == -7.).all() and batch[4].all())
-
-    def test_hindsight_cannot_evict_the_last_real_failure_from_a_small_buffer(self):
-        buf = ReplayBuffer(2, np.random.default_rng(3))
+    def test_per_uses_td_errors_for_both_sources_and_replaces_overwritten_priorities(self):
+        buf = ReplayBuffer(3, np.random.default_rng(3), alpha=1., epsilon=1.)
         state = np.zeros(STATE_DIM, dtype=np.float32)
         buf.add_real(state, np.zeros(ACTION_DIM), -4., state, True)
-        buf.add_hindsight([grasp_path("place")], 1.)
-        self.assertEqual((len(buf), buf.real_size, buf.her_size), (2, 1, 1))
-        batch, her_count = buf.sample(8, 0., "cpu")
+        buf.add_hindsight([grasp_path("place")])
+        buf.update_priorities([0, 1, 1, 2], torch.tensor([0., -7., 4., 1.]))
+        batch, her_count, slots, weights = buf.sample_prioritized(10000, 1., "cpu")
+        masses = np.array([1., 8., 2.])
+        np.testing.assert_allclose(np.bincount(slots, minlength=3) / len(slots), masses / masses.sum(), atol=.02)
+        np.testing.assert_allclose(weights.numpy(), 1. / masses[slots])
+        self.assertEqual(her_count, int((batch[2] != -4.).sum()))
+        # Replace all entries with real experience. The evicted priorities must not
+        # survive in their slots; new entries start with the same maximum priority.
+        for i in range(3):
+            buf.add_real(state, np.zeros(ACTION_DIM), i + 1., state, True)
+        self.assertEqual((len(buf), buf.real_size, buf.her_size), (3, 3, 0))
+        batch, her_count, _, weights = buf.sample_prioritized(128, 1., "cpu")
         self.assertEqual(her_count, 0)
-        self.assertTrue((batch[2] == -4.).all())
+        self.assertEqual(set(batch[2].tolist()), {1., 2., 3.})
+        torch.testing.assert_close(weights, torch.ones_like(weights))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "DDPG integration test requires CUDA")
+    def test_generation_stops_after_inclusive_limit_and_old_her_remains_available(self):
+        for limit in (0, 1):
+            with self.subTest(limit=limit), tempfile.TemporaryDirectory() as tmp:
+                # Supply the same verified candidate each time the generator is called,
+                # independent of whether the initial random policy happens to grasp.
+                with patch("goal_relabel_trial.train.generate", return_value=grasp_path("place")) as generator:
+                    main(["--out", tmp, "--steps", "200", "--her-generation-episodes", str(limit),
+                          "--batch-size", "128", "--seed", "7"])
+                with (Path(tmp) / "her_episodes.jsonl").open(encoding="utf-8") as log:
+                    reports = [json.loads(line) for line in log]
+                self.assertGreaterEqual(len(reports), 2)
+                self.assertEqual(generator.call_count, limit)
+                for row in reports:
+                    self.assertEqual(row["generation_attempted"], row["episode_number"] <= limit)
+                    self.assertEqual(row["keep_probability"], float(row["episode_number"] <= limit))
+                with (Path(tmp) / "progress.jsonl").open(encoding="utf-8") as log:
+                    episodes = [json.loads(line) for line in log]
+                self.assertEqual(episodes[-1]["her_transitions_added"], 2 * limit)
+                self.assertEqual(episodes[-1]["her_draws_this_episode"] > 0, bool(limit))
+                for row in episodes:
+                    self.assertEqual(row["replay_mode"], "uniform" if row["episode"] <= limit else "per")
+                self.assertGreater(episodes[-1]["per_updates"], 0)
+                self.assertEqual(load_actor(Path(tmp) / "final.pt").head_geometry, "both")
 
 
 class NetworkTests(unittest.TestCase):
+    def test_ddpg_geometry_enters_the_final_layer_including_for_saved_models(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for mode, extra_width in (("none", 0), ("position", 6), ("orientation", 6), ("both", 12)):
+                with self.subTest(mode=mode):
+                    actor = Actor(head_geometry=mode)
+                    states = torch.randn(2, STATE_DIM + extra_width)
+                    states[:, :STATE_DIM] = 0.
+                    captured = []
+                    with actor.fc4.register_forward_pre_hook(lambda module, args: captured.append(args[0].detach())):
+                        expected = actor(states)
+                    hidden = actor.fc3.out_features
+                    torch.testing.assert_close(captured[0][0, :hidden], captured[0][1, :hidden])
+                    torch.testing.assert_close(captured[0][:, hidden:], states[:, STATE_DIM:])
+                    checkpoint = {"algorithm": "DDPG", "actor": actor.state_dict()}
+                    if mode != "none":
+                        checkpoint["head_geometry"] = mode
+                    path = Path(tmp) / "model.pt"
+                    torch.save(checkpoint, path)
+                    torch.testing.assert_close(load_actor(path)(states), expected, atol=0, rtol=0)
+
     @unittest.skipUnless(torch.cuda.is_available(), "DDPG optimizer test requires CUDA")
     def test_bounded_actions_and_independent_target_updates(self):
         torch.manual_seed(9)

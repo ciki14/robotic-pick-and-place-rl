@@ -33,10 +33,14 @@ class ObjectSizeObservation(EpisodeProgressObservation):
         self.observation_space = gym.spaces.Dict({
             **self.observation_space.spaces,
             "object_size": gym.spaces.Box(0, np.inf, shape=(3,), dtype=np.float32),
+            "gripper_quat": gym.spaces.Box(-1, 1, shape=(4,), dtype=np.float64),
         })
 
     def observation(self, observation):
-        return {**super().observation(observation), "object_size": full_box_size(self.unwrapped.sim)}
+        sim = self.unwrapped.sim
+        robot = self.unwrapped.robot
+        return {**super().observation(observation), "object_size": full_box_size(sim),
+                "gripper_quat": sim.get_link_orientation(robot.body_name, robot.ee_link)}
 
 
 def make_env(env_id="PandaPickAndPlace-v3", *, weights=DEFAULT_WEIGHTS, native=False, render_mode="rgb_array",
