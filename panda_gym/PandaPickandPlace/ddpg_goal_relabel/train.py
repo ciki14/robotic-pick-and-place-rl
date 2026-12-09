@@ -25,8 +25,8 @@ from goal_relabel_trial.reward_rules import DEFAULT_WEIGHTS, RewardWeights
 from goal_relabel_trial.synthetic import HER_OBJECT_START
 from goal_relabel_trial.train import (
     DEFAULT_EPISODE_HORIZON, HER_METRICS,
-    HER_STAGE_DEFINITIONS, HIDDEN_SIZES, INPUT_LAYOUT, STATE_DIM, Scene, donor_frame,
-    encode, finish_hindsight, write_json,
+    HER_STAGE_DEFINITIONS, HIDDEN_SIZES, INPUT_LAYOUT, STATE_DIM, Scene, add_aligned_start_args, donor_frame,
+    encode, finish_hindsight, training_start, write_json,
 )
 from goal_relabel_trial.training_resume import (
     capture_rng, interrupted, load_resume, log_offset, open_run_log, parse_run_args,
@@ -54,6 +54,10 @@ def replay_composition(replay):
             "her_paths_evicted": replay.her_paths_evicted, "her_paths_replaced_by_real_grasp": replay.real_grasp_evictions}
 
 
+def episode_totals():
+    return dict.fromkeys(("episodes", "reached", "contacted", "grasped", "lifted", "placed"), 0)
+
+
 @dataclass
 class TrainingProgress:
     steps: int = 0
@@ -66,7 +70,11 @@ class TrainingProgress:
     elapsed_s: float = 0.0
     actor_loss: float | None = None
     critic_loss: float | None = None
-    natural: dict = field(default_factory=lambda: dict.fromkeys(("reached", "contacted", "grasped", "lifted", "placed"), 0))
+    natural: dict = field(default_factory=episode_totals)
+    aligned: dict = field(default_factory=episode_totals)
+    grasp_events: int = 0
+    drop_events: int = 0
+    event_counts_from_step: int = 0
     counts: dict = field(default_factory=lambda: dict.fromkeys(HER_METRICS, 0))
 
 
@@ -96,7 +104,7 @@ def train(args):
         "algorithm": "DDPG", "device_name": torch.cuda.get_device_name(device),
         "observation_layout": INPUT_LAYOUT, "state_dim": STATE_DIM, "encoded_state_dim": agent.actor.encoded_dim,
         "hidden_sizes": HIDDEN_SIZES,
-        "episode_horizon": DEFAULT_EPISODE_HORIZON, "training_start": "natural_reset",
+        "episode_horizon": DEFAULT_EPISODE_HORIZON, "training_start": training_start(args),
         "her_stage_definitions": HER_STAGE_DEFINITIONS, "her_object_start": HER_OBJECT_START if args.synthetic else None,
         "her_schedule": "Generate through the configured real episode, inclusive, using a fixed path retention probability.",
         "replay_mode": "per",
@@ -108,6 +116,10 @@ def train(args):
     if run.steps > args.steps:
         raise ValueError(f"--max-steps must be at least the {run.steps} steps already saved.")
     if saved is not None:
+        # Older runs recorded only natural starts and episode-level grasp statistics.
+        run.natural.setdefault("episodes", run.episodes)
+        if "grasp_events" not in saved["progress"]:
+            run.event_counts_from_step = run.steps
         for name in TRAINING_COMPONENTS:
             getattr(agent, name).load_state_dict(saved["agent"][name])
         replay.load_state_dict(saved["replay"])
@@ -123,7 +135,8 @@ def train(args):
             stop = stack.enter_context(interrupted())
             env = stack.enter_context(closing(make_env(env_id, weights=args.weights,
                                                       render_mode="human" if args.render else "rgb_array")))
-            scene = Scene(env, args.seed, 1)
+            scene = Scene(env, args.seed, 1, aligned_start_probability=args.aligned_start_probability,
+                          aligned_start_anneal_episodes=args.aligned_start_anneal_episodes)
             offsets = {}
             if saved is not None:
                 restore_scene(scene, saved["scene"])
@@ -169,14 +182,15 @@ def train(args):
                 if args.render:
                     time.sleep(max(0.0, last_frame + info["step_duration"] - time.monotonic()))
                     last_frame = time.monotonic()
-                grasp_success = bool(info["grasp_event"] or (not scene.obs["holding"][0] and obs["holding"][0]))
+                grasp_success = scene.record_events(obs, info)
+                run.grasp_events += int(info["grasp_event"])
+                run.drop_events += int(info["drop_event"])
                 replay.add_real(state, action, reward, encode(obs, head_geometry=args.head_geometry), terminated,
                                 grasp_success=grasp_success)
                 if keep > 0:
                     after = donor_frame(env, obs)
                     after["_step_duration"] = info["step_duration"]
                     scene.episode.append((before, action.copy(), after))
-                scene.legal_grasp |= grasp_success
                 scene.measure(obs)
                 scene.obs = obs
                 run.episode_return += reward
@@ -200,12 +214,17 @@ def train(args):
                 if ended:
                     events = {"reached": bool(scene.reached), "contacted": bool(scene.contacted),
                               "grasped": scene.legal_grasp, "lifted": bool(scene.lifted), "placed": bool(info["place_event"])}
+                    totals = run.aligned if scene.start_kind == "aligned" else run.natural
+                    totals["episodes"] += 1
                     for name, occurred in events.items():
-                        run.natural[name] += occurred
+                        totals[name] += occurred
                     milestones = {name: run.counts[f"her_ppo_{name}_trajectories"] for name in stages}
                     row = {"steps": run.steps, "episode": run.episodes, "reset_seed": scene.seed, "events": events,
                            "episode_return": run.episode_return, "timeout": bool(info["timeout"]),
-                           "natural_totals": run.natural, "updates": run.updates,
+                           **scene.start_log(), "grasp_events": scene.grasp_events, "drop_events": scene.drop_events,
+                           "total_grasp_events": run.grasp_events, "total_drop_events": run.drop_events,
+                           "event_counts_from_step": run.event_counts_from_step,
+                           "natural_totals": run.natural, "aligned_totals": run.aligned, "updates": run.updates,
                            "actor_loss": run.actor_loss, "critic_loss": run.critic_loss,
                            "her_keep_probability": keep, "her_draws_this_episode": run.her_draws,
                            "replay_mode": "per", "per_updates": run.updates, "replay": replay_composition(replay),
@@ -214,13 +233,14 @@ def train(args):
                            "her_transitions_added": run.her_transitions, "elapsed_s": round(time.monotonic() - start_time, 2)}
                     progress.write(json.dumps(row, allow_nan=False) + "\n")
                     print(f"{run.steps}/{args.steps} steps, natural grasps/places/episodes "
-                          f"{run.natural['grasped']}/{run.natural['placed']}/{run.episodes}, "
+                          f"{run.natural['grasped']}/{run.natural['placed']}/{run.natural['episodes']}, "
+                          f"aligned {run.aligned['grasped']}/{run.aligned['placed']}/{run.aligned['episodes']}, "
                           f"HER replay {'/'.join(stages)} {'/'.join(str(milestones[s]) for s in stages)}, "
                           f"HER draws this episode {run.her_draws}, replay {row['replay_mode']}, "
                           f"HER in buffer {replay.her_size}/{len(replay)} ({row['replay']['her_fraction']:.1%})", flush=True)
                     run.episode_return, run.her_draws = 0.0, 0
                     noise.reset()
-                    scene.reset()
+                    scene.reset(completed_episodes=run.episodes)
                 if run.steps % args.checkpoint_every == 0:
                     checkpoint()
                     save_checkpoint(args.out / "checkpoint.pt", agent, run.steps, run.episodes)
@@ -230,6 +250,8 @@ def train(args):
             save_checkpoint(args.out / ("final.pt" if complete else "checkpoint.pt"), agent, run.steps, run.episodes)
             write_json(args.out / "status.json", {"status": "complete" if complete else "interrupted",
                        "steps": run.steps, "episodes": run.episodes, "updates": run.updates, "natural_totals": run.natural,
+                       "aligned_totals": run.aligned, "total_grasp_events": run.grasp_events,
+                       "total_drop_events": run.drop_events, "event_counts_from_step": run.event_counts_from_step,
                        "her_transitions_added": run.her_transitions, "total_her_draws": run.total_her_draws,
                        "per_updates": run.updates, "replay": replay_composition(replay),
                        "her_replay_quota_skipped": run.counts["her_replay_quota_skipped"]})
@@ -244,6 +266,7 @@ def train(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reward", choices=("sparse", "dense"), default="sparse")
+    add_aligned_start_args(parser)
     parser.add_argument("--head-geometry", choices=tuple(HEAD_GEOMETRY_DIMS), default="both",
                         help="Relative position and/or orientation features concatenated at the action head.")
     parser.add_argument("--synthetic", action=argparse.BooleanOptionalAction, default=True)
@@ -276,6 +299,8 @@ def main(argv=None):
         parser.add_argument("--weight-" + field.name, type=float, default=getattr(DEFAULT_WEIGHTS, field.name))
     argv = sys.argv[1:] if argv is None else argv
     args = parse_run_args(parser, argv or ["--render"], "DDPG")
+    if not 0 <= args.aligned_start_probability <= 1 or args.aligned_start_anneal_episodes < 0:
+        parser.error("Use an aligned-start probability in [0, 1] and a nonnegative annealing interval.")
     if not args.device.startswith("cuda"):
         parser.error("Training requires a CUDA device.")
     if args.seed < 0 or args.her_generation_episodes < 0 or min(args.steps, args.batch_size, args.buffer_size, args.checkpoint_every) < 1:

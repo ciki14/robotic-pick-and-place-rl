@@ -75,6 +75,8 @@ class TrainingResumeTests(unittest.TestCase):
         parser.add_argument("--max-steps", "--steps", dest="steps", type=int, default=400)
         parser.add_argument("--synthetic", action=argparse.BooleanOptionalAction, default=True)
         parser.add_argument("--seed", type=int, default=40)
+        parser.add_argument("--aligned-start-probability", type=float, default=.5)
+        parser.add_argument("--weight-drop", type=float, default=15.)
         with TemporaryDirectory() as tmp:
             directory = Path(tmp)
             (directory / "config.json").write_text(json.dumps({"algorithm": "DDPG", "steps": 41,
@@ -82,6 +84,8 @@ class TrainingResumeTests(unittest.TestCase):
             resume.save_resume(directory, "DDPG", {})
             args = resume.parse_run_args(parser, ["--resume", tmp], "DDPG")
             self.assertEqual((args.steps, args.seed, args.synthetic, args.out), (41, 7, False, directory.resolve()))
+            self.assertEqual(args.aligned_start_probability, 0.)
+            self.assertIsNone(args.weight_drop)
             args = resume.parse_run_args(parser, ["--resume", tmp, "--max-steps", "51"], "DDPG")
             self.assertEqual(args.steps, 51)
             with patch.object(parser, "error", side_effect=ValueError) as error, self.assertRaises(ValueError):

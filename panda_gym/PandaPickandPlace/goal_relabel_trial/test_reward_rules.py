@@ -11,12 +11,19 @@ class SharedRewardTests(unittest.TestCase):
     def test_command_magnitude_and_elapsed_seconds_are_separate(self):
         a = np.array([1., 0., 0., -1.])
         np.testing.assert_allclose(reward_costs(a, .04), [.02, .004, .01])
-        self.assertAlmostEqual(reward_for_step(a / 2, .04), -.016)
+        np.testing.assert_allclose(reward_costs(a / 2, .04), [.005, .002, .01])
+        self.assertAlmostEqual(reward_for_step(a / 2, .04), -.017)
+        self.assertEqual(reward_costs(a / 2, .04), reward_costs(-a / 2, .04))
+        self.assertAlmostEqual(reward_for_step(a / 2, .04, weights=RewardWeights(drop=None)), -.016)
         self.assertAlmostEqual(reward_for_step(a, .08), 2 * reward_for_step(a, .04))
         self.assertAlmostEqual(reward_for_step(np.zeros(4), .04), -.01)
         self.assertEqual(reward_for_step(a, 0, collision=True), 0.)
         with self.assertRaises(ValueError):
             RewardWeights(time=-1)
+        with self.assertRaises(ValueError):
+            RewardWeights(drop=10)
+        with self.assertRaises(ValueError):
+            RewardWeights(place=10)
 
     def test_event_priority_and_dense_term(self):
         a = [0, 0, 0, -1]
@@ -26,6 +33,8 @@ class SharedRewardTests(unittest.TestCase):
                                reward_for_step(a, .04, distance=.2))
         self.assertAlmostEqual(reward_for_step(a, .04, collision=True, weights=RewardWeights(collision=.25)), -.264)
         self.assertAlmostEqual(reward_for_step(a, .04, placed=True, distance=.2), 19.978)
+        self.assertAlmostEqual(reward_for_step(a, .04, dropped=True), -15.014)
+        self.assertAlmostEqual(reward_for_step(a, .04, dropped=True, collision=True, timeout=True), -35.014)
 
     def test_deadline_and_simultaneous_events(self):
         a = [0, 0, 0, -1]

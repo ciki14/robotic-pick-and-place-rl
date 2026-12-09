@@ -190,8 +190,58 @@ class ContactTaskTests(unittest.TestCase):
             _, reward, terminated, _, info = env.step(action)
             self.assertFalse(terminated or info["grasp_event"] or info["is_success"])
             self.assertTrue(info["native_success"])
+            self.assertFalse(info["drop_event"])
             self.assertEqual(info["step_duration"], env.sim.dt)
             self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt))
+
+    def test_table_release_regrasp_and_airborne_fall(self):
+        # A supported release, a second physical pinch, then a release in mid-air.
+        for legacy in (False, True):
+            weights = RewardWeights(drop=None if legacy else 15.)
+            with self.subTest(legacy=legacy), closing(make_env(weights=weights)) as env:
+                obs, _ = env.reset(seed=42)
+                env.unwrapped.task.goal = np.array([-.13, -.13, .19])
+                teacher = Teacher()
+                grasps, drops = [], []
+
+                def step(action):
+                    nonlocal obs
+                    action = np.asarray(action, dtype=np.float32)
+                    obs, reward, terminated, truncated, info = env.step(action)
+                    self.assertFalse(terminated or truncated)
+                    if info["grasp_event"]:
+                        grasps.append(reward)
+                    if info["drop_event"]:
+                        drops.append(reward)
+                    self.assertAlmostEqual(reward, reward_for_step(action, info["step_duration"],
+                                           collision=info["collision"], grasp=info["grasp_event"],
+                                           dropped=info["drop_event"], weights=weights))
+
+                def acquire():
+                    for _ in range(25):
+                        step(teacher.act(obs))
+                        if obs["holding"][0]:
+                            return
+                    self.fail("Failed to establish physical pinch")
+
+                acquire()
+                for _ in range(6):
+                    step([0., 0., 0., -1.])
+                for _ in range(14):
+                    step([0., 0., 0., 1.])
+                self.assertFalse(obs["holding"][0])
+                self.assertEqual((len(grasps), len(drops)), (1, 0))
+                acquire()
+                for _ in range(6):
+                    step([0., 0., .5, -1.])
+                self.assertTrue(obs["holding"][0])
+                self.assertGreater(obs["achieved_goal"][2], .08)
+                for _ in range(14):
+                    step([0., 0., 0., 1.])
+                self.assertFalse(obs["holding"][0])
+                self.assertEqual((len(grasps), len(drops)), (1, 0) if legacy else (2, 1))
+                if not legacy:
+                    self.assertLess(grasps[-1] + drops[0], 0.)
 
     def test_dense_distance_and_user_weights_use_executed_time(self):
         weights = RewardWeights(arm=2.0, gripper=3.0, time=4.0, distance=1.7)

@@ -14,6 +14,9 @@ else:
                               inner_pad_links, reward_costs, reward_for_step)
 
 
+DROP_DISTANCE = 0.005  # Metres of unsupported descent after loss of a confirmed grasp.
+
+
 class ContactTask(gym.Wrapper):
     """Track physical grasp state and rewards at each Panda simulation substep."""
 
@@ -33,6 +36,10 @@ class ContactTask(gym.Wrapper):
         self.robot = self.unwrapped.robot
         self.sim = self.unwrapped.sim
         self.client = self.sim.physics_client
+        if not observe_only and weights.drop is not None:
+            # Keep contact ordering reproducible when a pregrasp pose is installed
+            # in a fresh verifier or reconstructed from a training checkpoint.
+            self.client.setPhysicsEngineParameter(deterministicOverlappingPairs=1)
         self.robot_id = self.sim._bodies_idx[self.robot.body_name]
         self.box_id = self.sim._bodies_idx["object"]
         self.substep_dt = self.sim.dt / self.sim.n_substeps
@@ -65,6 +72,7 @@ class ContactTask(gym.Wrapper):
         self.pending_origin = None
         self.pending_time = 0.0
         self.unloaded_time = 0.0
+        self.release_peak_z = None
         if not self.observe_only:
             info = {**info, "native_success": bool(info["is_success"]), "is_success": False, "timeout": False}
         return self._with_holding(obs), info
@@ -114,21 +122,40 @@ class ContactTask(gym.Wrapper):
                 self.holding = False
         return event, bilateral
 
+    def _fell_after_release(self, released):
+        if self.holding:
+            self.release_peak_z = None
+            return False
+        if not released and self.release_peak_z is None:
+            return False
+        z = self.client.getBasePositionAndOrientation(self.box_id)[0][2]
+        if self.release_peak_z is None or z > self.release_peak_z:
+            self.release_peak_z = z
+        if self.release_peak_z - z >= DROP_DISTANCE:
+            self.release_peak_z = None
+            return True
+        # A supported release on the table completes the release without a fall.
+        contacts = self.client.getContactPoints(bodyA=self.box_id)
+        if any(p[2] != self.robot_id and p[7][2] > 0.5 and p[9] > 0 for p in contacts):
+            self.release_peak_z = None
+        return False
+
     def step(self, action):
         if self.finished:
             raise gym.error.ResetNeeded("Reset the contact task before another action.")
         command = np.clip(np.asarray(action, dtype=np.float32), self.action_space.low, self.action_space.high)
-        grasp = placed = collision = False
+        grasp = placed = collision = dropped = False
         substeps = 0
         was_holding = self.holding
         closing = bool(command[-1] < 0)
 
         def advance():
-            nonlocal substeps, grasp, placed, collision
+            nonlocal substeps, grasp, placed, collision, dropped
             continuous_hold = was_holding
             for _ in range(self.sim.n_substeps):
                 self.client.stepSimulation()
                 substeps += 1
+                held_before_substep = self.holding
                 event, bilateral = self._inspect(closing)
                 if self.observe_only:
                     continue
@@ -140,10 +167,12 @@ class ContactTask(gym.Wrapper):
                     # A new pinch on this action must qualify on a later clean step.
                     self.holding = continuous_hold
                     grasp = False
-                    continue
-                if event == "grasp" and not self.grasp_awarded:
-                    grasp = True
-                if self.holding and bilateral:
+                elif event == "grasp":
+                    eligible = not was_holding if self.weights.drop is not None else not self.grasp_awarded
+                    grasp |= eligible
+                if self.weights.drop is not None:
+                    dropped |= self._fell_after_release(was_holding and held_before_substep and not self.holding)
+                if not collision and self.holding and bilateral:
                     task = self.unwrapped.task
                     if bool(task.is_success(task.get_achieved_goal(), task.get_goal())):
                         placed = True
@@ -159,6 +188,8 @@ class ContactTask(gym.Wrapper):
             self.sim.step = original_step
         if self.observe_only:
             return self._with_holding(obs), native_reward, native_terminated, truncated, info
+        if self.weights.drop is not None:
+            grasp &= self.holding
         self.grasp_awarded |= grasp
         deadline = self.episode_horizon is not None and self.episode_steps >= self.episode_horizon
         timeout = deadline and not placed
@@ -170,12 +201,13 @@ class ContactTask(gym.Wrapper):
         if self.dense:
             target = obs["desired_goal"] if was_holding else obs["observation"][:3]
             distance = np.linalg.norm(obs["achieved_goal"] - target)
-        reward = reward_for_step(command, duration, collision=collision, grasp=grasp, placed=placed,
+        reward = reward_for_step(command, duration, collision=collision, grasp=grasp, dropped=dropped, placed=placed,
                                  timeout=timeout, distance=distance, weights=self.weights)
         arm, gripper, time = reward_costs(command, duration, self.weights)
         return self._with_holding(obs), reward, terminated, truncated, {
             **info, "native_success": bool(info["is_success"]), "native_reward": float(native_reward),
             "is_success": placed, "collision": collision, "timeout": timeout, "grasp_event": grasp, "place_event": placed,
+            "drop_event": dropped,
             "holding": self.holding, "step_duration": duration, "arm_cost": arm, "gripper_cost": gripper,
             "time_cost": time, "distance_cost": 0.0 if distance is None else float(self.weights.distance * duration * distance),
         }

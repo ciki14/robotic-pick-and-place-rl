@@ -29,6 +29,7 @@ from torch.distributions import Normal
 from torch.nn import functional as F
 
 if __package__:
+    from .aligned_reset import try_aligned_start
     from .action_bounds import (ARM_STEP_METERS, GRIPPER_STEP_METERS, HER_BOUND_ROUNDOFF, MAX_APERTURE, WORKSPACE_HIGH,
                                 WORKSPACE_LOW, action_bounds, bounds_numpy)
     from .episode_clock import DEFAULT_EPISODE_HORIZON, episode_progress
@@ -37,6 +38,7 @@ if __package__:
     from .synthetic import GOAL_RADIUS, HER_OBJECT_START, generate
     from . import training_resume as resume_io
 else:
+    from aligned_reset import try_aligned_start
     from action_bounds import (ARM_STEP_METERS, GRIPPER_STEP_METERS, HER_BOUND_ROUNDOFF, MAX_APERTURE, WORKSPACE_HIGH,
                                WORKSPACE_LOW, action_bounds, bounds_numpy)
     from episode_clock import DEFAULT_EPISODE_HORIZON, episode_progress
@@ -48,6 +50,10 @@ else:
 HERE = Path(__file__).resolve().parent
 
 MAX_TRAINING_STEPS = 409600  # Total real environment steps when running this file without arguments.
+
+ALIGNED_START_PROBABILITY = 0.5
+
+ALIGNED_START_ANNEAL_EPISODES = 500
 
 HER_MAX_PROBABILITY = 1.0  # 第一个真实回合中，每条合格 HER 轨迹的保留概率（0 到 1）。
 
@@ -89,7 +95,8 @@ BOUNDED_ACTION_SPEC = {
 
 PICK, PLACE = 0, 1
 
-NATURAL_METRICS = ("natural_steps", "natural_episodes", "natural_reached", "natural_grasps", "natural_places")
+START_METRICS = tuple(f"{kind}_{metric}" for kind in ("natural", "aligned")
+                      for metric in ("steps", "episodes", "reached", "grasps", "places"))
 
 HER_STAGE_DEFINITIONS = {
     "reached": "Wrist within 5 cm of the box at the end of an approach or grasp action.",
@@ -182,20 +189,33 @@ def donor_frame(env, obs):
         frame["gripper_quat"] = np.asarray(pose[1], dtype=np.float64)
     return frame
 
+def training_start(args):
+    if getattr(args, "aligned_start_probability", 0.0) and args.aligned_start_anneal_episodes:
+        return "linearly_annealed_aligned_starts"
+    return "natural_reset"
+
+def aligned_probability(completed_episodes, initial_probability, anneal_episodes):
+    if anneal_episodes == 0:
+        return 0.0
+    return initial_probability * max(0.0, 1.0 - completed_episodes / anneal_episodes)
+
 class Scene:
     """One real simulator, with a reproducible stream of initially unsolved goals."""
 
-    def __init__(self, env, seed, stride):
+    def __init__(self, env, seed, stride, *, aligned_start_probability=0.0,
+                 aligned_start_anneal_episodes=ALIGNED_START_ANNEAL_EPISODES):
         self.env = env
         self.next_seed = seed
         self.stride = stride
+        self.aligned_start_probability = aligned_start_probability
+        self.aligned_start_anneal_episodes = aligned_start_anneal_episodes
         self.reset()
 
     @property
     def mode(self):
         return PLACE if self.obs["holding"][0] else PICK
 
-    def reset(self):
+    def reset(self, completed_episodes=0):
         resume_io.reset_scene_physics(self)
         while True:
             seed = self.next_seed
@@ -204,16 +224,44 @@ class Scene:
             if not info["native_success"]:
                 break
         self.seed = seed
+        self.completed_at_reset = completed_episodes
+        self.start_probability = aligned_probability(completed_episodes, self.aligned_start_probability,
+                                                     self.aligned_start_anneal_episodes)
+        # A separate episode-seeded stream keeps the choice independent of action noise and HER.
+        self.alignment_requested = self.start_probability > 0 and (
+            np.random.default_rng([seed, 73251]).random() < self.start_probability)
+        self.start_kind = "natural"
+        if self.alignment_requested:
+            self.obs, aligned = try_aligned_start(self.env, self.obs, seed)
+            if aligned:
+                self.start_kind = "aligned"
         self.episode = []
         self.resume_actions = []
         self.episode_start_step = self.env.episode_steps
         self.initial_hand = self.obs["observation"][:3].copy()
+        self.initial_hand_quat = self.obs["gripper_quat"].copy()
         self.initial_cube = self.obs["achieved_goal"].copy()
+        self.initial_cube_euler = self.obs["observation"][10:13].copy()
         self.initial_goal = self.obs["desired_goal"].copy()
         self.legal_grasp = False
+        self.grasp_events = self.drop_events = 0
         self.start_z = float(self.obs["achieved_goal"][2])
         self.reached = self.contacted = self.lifted = self.previous_contact = self.grasped = False
         self.native_success = False
+
+    def record_events(self, obs, info):
+        grasp = bool(info["grasp_event"] or (not self.obs["holding"][0] and obs["holding"][0]))
+        self.legal_grasp |= grasp
+        self.grasp_events += int(info["grasp_event"])
+        self.drop_events += int(info["drop_event"])
+        return grasp
+
+    def start_log(self):
+        return {"start_kind": self.start_kind, "aligned_start_probability": self.start_probability,
+                "aligned_start_requested": self.alignment_requested, "completed_episodes_at_reset": self.completed_at_reset,
+                "initial_hand": self.initial_hand.tolist(), "initial_gripper_quat_xyzw": self.initial_hand_quat.tolist(),
+                "initial_cube": self.initial_cube.tolist(), "initial_cube_euler_xyz": self.initial_cube_euler.tolist(),
+                "goal": self.initial_goal.tolist()}
 
     def measure(self, obs):
         robot, obj = obs["observation"], obs["achieved_goal"]
@@ -389,6 +437,8 @@ def finish_hindsight(scene, completed, args, hindsight, counts, log, *, episode_
                       "source_initial_box_xyz": scene.initial_cube.tolist(), "source_goal_xyz": scene.initial_goal.tolist(),
                       "generated": False, "training_trajectories": 0, "schedule_skipped": 0, "replay_quota_skipped": 0,
                       "trajectories": [], "rejected_candidates": dict.fromkeys(HER_REJECTION_REASONS, 0)}
+            report["source_start_kind"] = getattr(scene, "start_kind", "natural")
+            report["source_aligned_start_probability"] = getattr(scene, "start_probability", 0.0)
             log.write(json.dumps(report, allow_nan=False) + "\n")
         return
     diagnostics = {}
@@ -408,6 +458,8 @@ def finish_hindsight(scene, completed, args, hindsight, counts, log, *, episode_
         report["episode_number"] = episode_number
         report["keep_probability"] = keep
         report["generation_attempted"] = True
+        report["source_start_kind"] = getattr(scene, "start_kind", "natural")
+        report["source_aligned_start_probability"] = getattr(scene, "start_probability", 0.0)
         log.write(json.dumps(report, allow_nan=False) + "\n")
 
 def encode_hindsight(hindsight, device, *, bounded_actions=False, head_geometry="none"):

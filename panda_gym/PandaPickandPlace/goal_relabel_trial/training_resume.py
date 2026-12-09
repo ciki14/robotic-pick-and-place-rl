@@ -42,6 +42,12 @@ def parse_run_args(parser, argv, algorithm):
     if not isinstance(config, dict) or config.get("algorithm", "PPO") != algorithm:
         parser.error(f"The run in {directory} is incompatible with {algorithm}.")
     saved = {name: config[name] for name in vars(args) if name in config and name not in ("out", "resume")}
+    # Older runs used only natural resets, paid the grasp bonus once, and
+    # charged a squared gripper command. Their replay already holds those rewards.
+    if "aligned_start_probability" in vars(args) and "aligned_start_probability" not in config:
+        saved["aligned_start_probability"] = 0.0
+    if "weight_drop" in vars(args) and "weight_drop" not in config:
+        saved["weight_drop"] = None
     args = parser.parse_args(argv, namespace=argparse.Namespace(**saved))
     for name in saved.keys() - {"steps", "render", "device", "checkpoint_every"}:
         if getattr(args, name) != saved[name]:
@@ -154,11 +160,13 @@ def scene_state(scene):
 def restore_scene(scene, saved):
     """Recreate live solver, wrapper clocks and contact history using the recorded actions."""
     scene.next_seed = saved["seed"]
-    scene.reset()
+    scene.reset(completed_episodes=saved.get("completed_at_reset", 0))
     obs = scene.obs
     actions = saved["resume_actions"]
     for i, action in enumerate(actions):
-        obs, _, terminated, truncated, _ = scene.env.step(action)
+        obs, _, terminated, truncated, info = scene.env.step(action)
+        scene.grasp_events += int(info["grasp_event"])
+        scene.drop_events += int(info["drop_event"])
         if (terminated or truncated) and i != len(actions) - 1:
             raise ValueError(f"Episode {saved['seed']} ended early during checkpoint reconstruction.")
     for key, expected in saved["obs"].items():

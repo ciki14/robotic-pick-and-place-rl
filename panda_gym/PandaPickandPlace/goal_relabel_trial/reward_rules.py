@@ -17,10 +17,14 @@ class RewardWeights:
     place: float = 20.0
     distance: float = 1.0
     timeout: float = 20.0
+    drop: float | None = 15.0  # None selects the reward semantics of older checkpoints.
 
     def __post_init__(self):
-        if any(not math.isfinite(val) or val < 0 for val in vars(self).values()):
+        if any(not math.isfinite(val) or val < 0 for key, val in vars(self).items()
+               if key != "drop" or val is not None):
             raise ValueError("Reward weights must be finite and nonnegative.")
+        if self.drop is not None and (self.drop <= self.grasp or self.place <= self.grasp):
+            raise ValueError("The drop penalty and place bonus must each exceed the grasp bonus.")
 
 
 DEFAULT_WEIGHTS = RewardWeights()
@@ -36,17 +40,20 @@ def reward_costs(action, dt, weights=DEFAULT_WEIGHTS):
     a = np.asarray(action)
     if a.shape != (4,):
         raise ValueError("Expected three arm commands and one gripper command.")
+    grip = abs(float(a[3])) if weights.drop is not None else float(a[3]) ** 2
     return (weights.arm * dt * float(a[:3] @ a[:3]),
-            weights.gripper * dt * float(a[3]) ** 2,
+            weights.gripper * dt * grip,
             weights.time * dt)
 
 
-def reward_for_step(action, dt, *, collision=False, grasp=False, placed=False, timeout=False,
+def reward_for_step(action, dt, *, collision=False, grasp=False, dropped=False, placed=False, timeout=False,
                     distance=None, weights=DEFAULT_WEIGHTS):
     """Settle one step. A last-step grasp still earns its bonus on an unfinished task."""
     reward = -sum(reward_costs(action, dt, weights))
     if distance is not None:
         reward -= weights.distance * dt * float(distance)
+    if dropped and weights.drop is not None:
+        reward -= weights.drop
     if collision:
         # A prohibited contact invalidates successes on this action. The task
         # deadline still applies even when the last action also made contact.
