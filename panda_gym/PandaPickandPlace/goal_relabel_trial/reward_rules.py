@@ -12,7 +12,7 @@ class RewardWeights:
     arm: float = 0.5
     gripper: float = 0.1
     time: float = 0.25
-    collision: float = 0.05  # Once per control step containing prohibited hand/object contact.
+    collision: float = 0.0
     grasp: float = 10.0
     place: float = 20.0
     distance: float = 1.0

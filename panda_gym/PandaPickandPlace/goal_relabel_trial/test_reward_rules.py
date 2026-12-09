@@ -14,16 +14,16 @@ class SharedRewardTests(unittest.TestCase):
         self.assertAlmostEqual(reward_for_step(a / 2, .04), -.016)
         self.assertAlmostEqual(reward_for_step(a, .08), 2 * reward_for_step(a, .04))
         self.assertAlmostEqual(reward_for_step(np.zeros(4), .04), -.01)
-        self.assertEqual(reward_for_step(a, 0, collision=True), -.05)
+        self.assertEqual(reward_for_step(a, 0, collision=True), 0.)
         with self.assertRaises(ValueError):
             RewardWeights(time=-1)
 
     def test_event_priority_and_dense_term(self):
         a = [0, 0, 0, -1]
         self.assertAlmostEqual(reward_for_step(a, .04, grasp=True), 9.986)
-        self.assertAlmostEqual(reward_for_step(a, .04, collision=True, grasp=True, placed=True), -.064)
+        self.assertAlmostEqual(reward_for_step(a, .04, collision=True, grasp=True, placed=True), -.014)
         self.assertAlmostEqual(reward_for_step(a, .04, collision=True, distance=.2),
-                               reward_for_step(a, .04, distance=.2) - .05)
+                               reward_for_step(a, .04, distance=.2))
         self.assertAlmostEqual(reward_for_step(a, .04, collision=True, weights=RewardWeights(collision=.25)), -.264)
         self.assertAlmostEqual(reward_for_step(a, .04, placed=True, distance=.2), 19.978)
 
@@ -32,7 +32,7 @@ class SharedRewardTests(unittest.TestCase):
         self.assertAlmostEqual(reward_for_step(a, .04, timeout=True), -20.014)
         self.assertAlmostEqual(reward_for_step(a, .04, timeout=True, grasp=True), -10.014)
         self.assertAlmostEqual(reward_for_step(a, .04, timeout=True, placed=True), 19.986)
-        self.assertAlmostEqual(reward_for_step(a, .04, timeout=True, collision=True), -20.064)
+        self.assertAlmostEqual(reward_for_step(a, .04, timeout=True, collision=True), -20.014)
         self.assertAlmostEqual(reward_for_step(a, .04, timeout=True, distance=.5,
                                                weights=RewardWeights(timeout=4)), -4.034)
 

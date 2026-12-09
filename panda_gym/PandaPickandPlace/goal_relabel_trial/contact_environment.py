@@ -1,4 +1,4 @@
-"""Reward legal grasps and penalize each action with prohibited hand/object contact."""
+"""Track physical contacts and reward verified grasps and placements."""
 
 import gymnasium as gym
 import numpy as np
