@@ -2,6 +2,7 @@ import json
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -39,7 +40,7 @@ def grasp_path(last_event):
 class ReplayTests(unittest.TestCase):
     def test_only_task_terminals_stop_bootstrapping_and_uniform_replay_is_reproducible(self):
         def replay():
-            buf = ReplayBuffer(8, np.random.default_rng(42))
+            buf = ReplayBuffer(8, np.random.default_rng(42), max_her_fraction=.8)
             state = np.zeros(STATE_DIM, dtype=np.float32)
             buf.add_real(state, np.zeros(ACTION_DIM), -7., state, True)
             for event in ("place", "timeout"):
@@ -58,35 +59,83 @@ class ReplayTests(unittest.TestCase):
         torch.testing.assert_close(terminals, rewards != 10.)
 
     def test_per_uses_td_errors_for_both_sources_and_replaces_overwritten_priorities(self):
-        buf = ReplayBuffer(3, np.random.default_rng(3), alpha=1., epsilon=1.)
+        buf = ReplayBuffer(3, np.random.default_rng(3), alpha=1., epsilon=1., max_her_fraction=.75)
         state = np.zeros(STATE_DIM, dtype=np.float32)
         buf.add_real(state, np.zeros(ACTION_DIM), -4., state, True)
         buf.add_hindsight([grasp_path("place")])
-        buf.update_priorities([0, 1, 1, 2], torch.tensor([0., -7., 4., 1.]))
+        initial, _, slots, _ = buf.sample_prioritized(128, 0., "cpu")
+        real, grasp, place = (slots[initial[2].numpy() == reward][0] for reward in (-4., 10., 20.))
+        buf.update_priorities([real, grasp, grasp, place], torch.tensor([0., -7., 4., 1.]))
         batch, her_count, slots, weights = buf.sample_prioritized(10000, 1., "cpu")
-        masses = np.array([1., 8., 2.])
+        masses = np.empty(3)
+        masses[[real, grasp, place]] = [1., 8., 2.]
         np.testing.assert_allclose(np.bincount(slots, minlength=3) / len(slots), masses / masses.sum(), atol=.02)
         np.testing.assert_allclose(weights.numpy(), 1. / masses[slots])
         self.assertEqual(her_count, int((batch[2] != -4.).sum()))
         # Replace all entries with real experience. The evicted priorities must not
         # survive in their slots; new entries start with the same maximum priority.
         for i in range(3):
-            buf.add_real(state, np.zeros(ACTION_DIM), i + 1., state, True)
+            buf.add_real(state, np.zeros(ACTION_DIM), i + 1., state, True, grasp_success=i == 0)
         self.assertEqual((len(buf), buf.real_size, buf.her_size), (3, 3, 0))
         batch, her_count, _, weights = buf.sample_prioritized(128, 1., "cpu")
         self.assertEqual(her_count, 0)
         self.assertEqual(set(batch[2].tolist()), {1., 2., 3.})
         torch.testing.assert_close(weights, torch.ones_like(weights))
 
+    def test_only_successes_displace_oldest_complete_her_paths(self):
+        buf = ReplayBuffer(8, np.random.default_rng(18), max_her_fraction=.5)
+        state, action = np.zeros(STATE_DIM), np.zeros(ACTION_DIM)
+        paths = [[replace(t, reward=base + i) for i, t in enumerate(grasp_path("place"))]
+                 for base in (10, 20, 30)]
+
+        def check_population(expected_her):
+            self.assertEqual(buf.her_size, len(expected_her))
+            uniform, uniform_her = buf.sample(512, "cpu")
+            prioritized, per_her, _, weights = buf.sample_prioritized(512, 1., "cpu")
+            for batch, drawn_her in ((uniform, uniform_her), (prioritized, per_her)):
+                rewards = batch[2]
+                self.assertEqual(set(rewards[rewards >= 0].tolist()), expected_her)
+                self.assertEqual(int((rewards >= 0).sum()), drawn_her)
+            torch.testing.assert_close(weights, torch.ones_like(weights))
+
+        for _ in range(4):
+            buf.add_real(state, action, -1., state, False)
+        self.assertEqual(buf.add_hindsight(paths[:2]), 4)
+        for _ in range(10):
+            buf.add_real(state, action, -1., state, True)
+        check_population({10., 11., 20., 21.})
+        self.assertEqual(buf.add_hindsight([paths[2]]), 2)
+        check_population({20., 21., 30., 31.})
+        buf.add_real(state, action, -2., state, False, grasp_success=True)
+        self.assertEqual((len(buf), buf.real_size), (7, 5))
+        check_population({30., 31.})
+
+    def test_quota_uses_current_occupancy_and_rejection_preserves_old_paths(self):
+        buf = ReplayBuffer(6, np.random.default_rng(10))
+        state, action = np.zeros(STATE_DIM), np.zeros(ACTION_DIM)
+        path = grasp_path("place")
+        buf.add_real(state, action, -1., state, False)
+        self.assertEqual(buf.add_hindsight([path[:1]]), 0)
+        for _ in range(2):
+            buf.add_real(state, action, -1., state, False)
+        self.assertEqual(buf.add_hindsight([path[:1]]), 1)
+        for _ in range(2):
+            buf.add_real(state, action, -1., state, False)
+        self.assertEqual(buf.add_hindsight([path]), 0)
+        self.assertEqual(buf.add_hindsight([[replace(path[0], event="move", reward=7.)]]), 0)
+        self.assertEqual((len(buf), buf.real_size, buf.her_size), (6, 5, 1))
+        batch, _ = buf.sample(128, "cpu")
+        self.assertEqual(set(batch[2].tolist()), {-1., 10.})
+
     @unittest.skipUnless(torch.cuda.is_available(), "DDPG integration test requires CUDA")
     def test_generation_stops_after_inclusive_limit_and_old_her_remains_available(self):
-        for limit in (0, 1):
-            with self.subTest(limit=limit), tempfile.TemporaryDirectory() as tmp:
+        for limit, fraction, admitted in ((0, .25, 0), (1, .25, 1), (1, .001, 0)):
+            with self.subTest(limit=limit, fraction=fraction), tempfile.TemporaryDirectory() as tmp:
                 # Supply the same verified candidate each time the generator is called,
                 # independent of whether the initial random policy happens to grasp.
                 with patch("goal_relabel_trial.train.generate", return_value=grasp_path("place")) as generator:
                     main(["--out", tmp, "--steps", "200", "--her-generation-episodes", str(limit),
-                          "--batch-size", "128", "--seed", "7"])
+                          "--max-her-fraction", str(fraction), "--batch-size", "128", "--seed", "7"])
                 with (Path(tmp) / "her_episodes.jsonl").open(encoding="utf-8") as log:
                     reports = [json.loads(line) for line in log]
                 self.assertGreaterEqual(len(reports), 2)
@@ -94,10 +143,15 @@ class ReplayTests(unittest.TestCase):
                 for row in reports:
                     self.assertEqual(row["generation_attempted"], row["episode_number"] <= limit)
                     self.assertEqual(row["keep_probability"], float(row["episode_number"] <= limit))
+                    self.assertEqual(row["generated"], row["episode_number"] <= limit)
+                    used = sum(path["used_for_training"] for path in row["trajectories"])
+                    self.assertEqual(row["training_trajectories"], used)
+                    self.assertEqual(used, admitted if row["episode_number"] == 1 else 0)
                 with (Path(tmp) / "progress.jsonl").open(encoding="utf-8") as log:
                     episodes = [json.loads(line) for line in log]
-                self.assertEqual(episodes[-1]["her_transitions_added"], 2 * limit)
-                self.assertEqual(episodes[-1]["her_draws_this_episode"] > 0, bool(limit))
+                self.assertEqual(episodes[-1]["her_transitions_added"], 2 * admitted)
+                self.assertEqual(episodes[-1]["her_draws_this_episode"] > 0, bool(admitted))
+                self.assertEqual(episodes[-1]["her_replay_stages"]["grasped"], admitted)
                 for row in episodes:
                     self.assertEqual(row["replay_mode"], "uniform" if row["episode"] <= limit else "per")
                 self.assertGreater(episodes[-1]["per_updates"], 0)

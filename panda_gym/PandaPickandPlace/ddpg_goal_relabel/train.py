@@ -18,7 +18,7 @@ if str(HERE.parent) not in sys.path:
     sys.path.insert(0, str(HERE.parent))
 
 from ddpg_goal_relabel.agent import DDPG, OUNoise
-from ddpg_goal_relabel.replay import ReplayBuffer
+from ddpg_goal_relabel.replay import DEFAULT_MAX_HER_FRACTION, ReplayBuffer
 from goal_relabel_trial.object_observation import make_env
 from goal_relabel_trial.relative_geometry import HEAD_GEOMETRY_DIMS
 from goal_relabel_trial.reward_rules import DEFAULT_WEIGHTS, RewardWeights
@@ -42,6 +42,12 @@ def save_checkpoint(path, agent, steps, episodes):
     tmp.replace(path)
 
 
+def replay_composition(replay):
+    return {"real_transitions": replay.real_size, "her_transitions": replay.her_size,
+            "her_fraction": replay.her_size / len(replay) if len(replay) else 0.0,
+            "her_paths_evicted": replay.her_paths_evicted, "her_paths_replaced_by_real_grasp": replay.real_grasp_evictions}
+
+
 def train(args):
     device = torch.device(args.device)
     if device.type != "cuda" or not torch.cuda.is_available():
@@ -53,7 +59,8 @@ def train(args):
     torch.set_num_threads(1)
     replay_seed, noise_seed = np.random.SeedSequence(args.seed).spawn(2)
     replay = ReplayBuffer(args.buffer_size, np.random.default_rng(replay_seed), alpha=args.per_alpha,
-                          epsilon=args.per_epsilon, head_geometry=args.head_geometry)
+                          epsilon=args.per_epsilon, head_geometry=args.head_geometry,
+                          max_her_fraction=args.max_her_fraction)
     noise = OUNoise(noise_seed, sigma=args.noise_sigma)
     agent = DDPG(device, args.actor_lr, args.critic_lr, args.gamma, args.tau, head_geometry=args.head_geometry)
     args.weights = RewardWeights(**{f.name: getattr(args, "weight_" + f.name) for f in fields(RewardWeights)})
@@ -67,7 +74,9 @@ def train(args):
         "her_stage_definitions": HER_STAGE_DEFINITIONS,
         "her_schedule": "Generate through the configured real episode, inclusive, using a fixed path retention "
                         "probability. Sample uniformly through that episode, then use proportional PER "
-                        "over all stored transitions until FIFO eviction.",
+                        "over all stored transitions.",
+        "her_retention": "Limit verified HER by its fraction of occupied transition slots. Only a new "
+                         "verified HER path or a real confirmed grasp can evict the oldest HER path, as a whole.",
     })
     save_checkpoint(args.out / "initial.pt", agent, 0, 0)
     print(f"DDPG on {torch.cuda.get_device_name(device)} ({device}); saving to {args.out}", flush=True)
@@ -99,12 +108,14 @@ def train(args):
                 if args.render:
                     time.sleep(max(0.0, last_frame + info["step_duration"] - time.monotonic()))
                     last_frame = time.monotonic()
-                replay.add_real(state, action, reward, encode(obs, head_geometry=args.head_geometry), terminated)
+                grasp_success = bool(info["grasp_event"] or (not scene.obs["holding"][0] and obs["holding"][0]))
+                replay.add_real(state, action, reward, encode(obs, head_geometry=args.head_geometry), terminated,
+                                grasp_success=grasp_success)
                 if keep > 0:
                     after = donor_frame(env, obs)
                     after["_step_duration"] = info["step_duration"]
                     scene.episode.append((before, action.copy(), after))
-                scene.legal_grasp |= bool(info["grasp_event"] or (not scene.obs["holding"][0] and obs["holding"][0]))
+                scene.legal_grasp |= grasp_success
                 scene.measure(obs)
                 scene.obs = obs
                 episode_return += reward
@@ -114,8 +125,8 @@ def train(args):
                 if ended and args.synthetic:
                     paths = []
                     finish_hindsight(scene, steps, args, paths, counts, her_log, episode_number=episodes,
-                                     keep_probability=keep)
-                    her_transitions += replay.add_hindsight(paths)
+                                     keep_probability=keep, admit_path=replay.add_hindsight_path)
+                    her_transitions += sum(map(len, paths))
                 if len(replay) >= args.batch_size:
                     if use_per:
                         batch, sampled_her, indices, weights = replay.sample_prioritized(args.batch_size, args.per_beta, device)
@@ -141,13 +152,15 @@ def train(args):
                            "natural_totals": natural, "updates": updates, "actor_loss": actor_loss, "critic_loss": critic_loss,
                            "her_keep_probability": keep, "her_draws_this_episode": her_draws,
                            "replay_mode": "per" if use_per else "uniform", "per_updates": per_updates,
+                           "replay": replay_composition(replay), "her_replay_quota_skipped": counts["her_replay_quota_skipped"],
                            "total_her_draws": total_her_draws, "her_replay_stages": milestones,
                            "her_transitions_added": her_transitions, "elapsed_s": round(time.monotonic() - start_time, 2)}
                     progress.write(json.dumps(row, allow_nan=False) + "\n")
                     print(f"{steps}/{args.steps} steps, natural grasps/places/episodes "
                           f"{natural['grasped']}/{natural['placed']}/{episodes}, "
                           f"HER replay {'/'.join(stages)} {'/'.join(str(milestones[s]) for s in stages)}, "
-                          f"HER draws this episode {her_draws}, replay {row['replay_mode']}", flush=True)
+                          f"HER draws this episode {her_draws}, replay {row['replay_mode']}, "
+                          f"HER in buffer {replay.her_size}/{len(replay)} ({row['replay']['her_fraction']:.1%})", flush=True)
                     episode_return, her_draws = 0.0, 0
                     noise.reset()
                     if steps < args.steps:
@@ -157,7 +170,8 @@ def train(args):
         save_checkpoint(args.out / "final.pt", agent, steps, episodes)
         write_json(args.out / "status.json", {"status": "complete", "steps": steps, "episodes": episodes, "updates": updates,
                    "natural_totals": natural, "her_transitions_added": her_transitions, "total_her_draws": total_her_draws,
-                   "per_updates": per_updates})
+                   "per_updates": per_updates, "replay": replay_composition(replay),
+                   "her_replay_quota_skipped": counts["her_replay_quota_skipped"]})
     except BaseException as exc:
         write_json(args.out / "status.json", {"status": "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed",
                    "steps": steps, "episodes": episodes, "updates": updates, "error": repr(exc)})
@@ -178,6 +192,8 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--buffer-size", type=int, default=100000)
+    parser.add_argument("--max-her-fraction", type=float, default=DEFAULT_MAX_HER_FRACTION,
+                        help="Maximum fraction of currently stored transitions that may be synthetic (default: %(default)s).")
     parser.add_argument("--per-alpha", type=float, default=0.6, help="Exponent on absolute TD error after the HER cutoff.")
     parser.add_argument("--per-beta", type=float, default=0.4, help="Fixed exponent for PER importance weights.")
     parser.add_argument("--per-epsilon", type=float, default=1e-6, help="Positive offset added to absolute TD error.")
@@ -200,6 +216,8 @@ def main(argv=None):
         parser.error("Use positive training counts and a nonnegative seed and HER generation limit.")
     if args.batch_size > args.buffer_size:
         parser.error("--batch-size exceeds --buffer-size.")
+    if not 0 <= args.max_her_fraction <= 1:
+        parser.error("--max-her-fraction must be in [0, 1].")
     if not 0 <= args.per_alpha <= 1 or not 0 <= args.per_beta <= 1 or not 0 < args.per_epsilon < math.inf:
         parser.error("Use PER alpha and beta in [0, 1] and a finite positive epsilon.")
     if not 0 <= args.her_keep_probability <= 1 or not 0 <= args.gamma <= 1 or not 0 < args.tau <= 1:

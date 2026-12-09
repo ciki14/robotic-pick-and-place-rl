@@ -1,4 +1,7 @@
-"""FIFO replay with uniform and proportional sampling of real and verified HER data."""
+"""Uniform and prioritized DDPG replay with a capped share of protected HER paths."""
+
+from collections import deque
+from fractions import Fraction
 
 import numpy as np
 import torch
@@ -7,12 +10,23 @@ from goal_relabel_trial.train import ACTION_DIM, STATE_DIM, encode_hindsight
 from goal_relabel_trial.relative_geometry import HEAD_GEOMETRY_DIMS
 
 
+DEFAULT_MAX_HER_FRACTION = 0.25
+
+
 class ReplayBuffer:
-    def __init__(self, capacity, rng, *, alpha=0.6, epsilon=1e-6, head_geometry="none"):
+    def __init__(self, capacity, rng, *, alpha=0.6, epsilon=1e-6, head_geometry="none",
+                 max_her_fraction=DEFAULT_MAX_HER_FRACTION):
         if capacity < 1:
             raise ValueError("Replay capacity must be positive.")
         self.capacity = capacity
         self.rng = rng
+        if not 0 <= max_her_fraction <= 1:
+            raise ValueError("The maximum HER fraction must be in [0, 1].")
+        # Decimal fractions such as 0.58 must admit exactly 58 out of 100.
+        self._fraction = Fraction(str(max_her_fraction))
+        self.her_paths_evicted = 0
+        self.real_grasp_evictions = 0
+        self.her_paths_rejected_by_cap = 0
         self.head_geometry = head_geometry
         state_dim = STATE_DIM + HEAD_GEOMETRY_DIMS[head_geometry]
         if not 0 <= alpha <= 1 or not 0 < epsilon < np.inf:
@@ -33,40 +47,63 @@ class ReplayBuffer:
             np.empty(capacity, dtype=bool),
         )
         self._is_her = np.empty(capacity, dtype=bool)
+        self._real_fifo = deque()
+        self._her_fifo = deque()  # Each entry owns every physical slot of a single successful path.
+        self._free = list(reversed(range(capacity)))
+        # A dense list of occupied slots supports uniform sampling even after
+        # an entire HER path is removed to admit a single successful real step.
+        self._active_slots = np.empty(capacity, dtype=np.intp)
+        self._active_positions = np.full(capacity, -1, dtype=np.intp)
         self._size = 0
-        self._next = 0
 
     def __len__(self):
         return self._size
 
     @property
     def her_size(self):
-        return int(np.count_nonzero(self._is_her[:self._size]))
+        return self._size - self.real_size
 
     @property
     def real_size(self):
-        return self._size - self.her_size
+        return len(self._real_fifo)
 
-    def _append(self, transition, is_her):
-        slot = self._next
-        for column, value in zip(self._data, transition):
-            column[slot] = value
-        self._is_her[slot] = is_her
-        self._set_masses(np.array([slot]), self._max_mass_seen)
-        self._next = (slot + 1) % self.capacity
-        self._size = min(self._size + 1, self.capacity)
+    def _store(self, columns, count, is_her):
+        slots = np.fromiter((self._free.pop() for _ in range(count)), dtype=np.intp, count=count)
+        for storage, values in zip(self._data, columns):
+            storage[slots] = values
+        self._is_her[slots] = is_her
+        self._active_slots[self._size:self._size + count] = slots
+        self._active_positions[slots] = np.arange(self._size, self._size + count)
+        self._size += count
+        self._set_masses(slots, self._max_mass_seen)
+        return slots
+
+    def _release(self, slots):
+        for slot in slots:
+            self._size -= 1
+            position = self._active_positions[slot]
+            last_slot = self._active_slots[self._size]
+            self._active_slots[position] = last_slot
+            self._active_positions[last_slot] = position
+            self._active_positions[slot] = -1
+            self._free.append(slot)
+        self._set_masses(np.asarray(slots), 0.0)
+
+    def _evict_her_path(self):
+        self._release(self._her_fifo.popleft())
+        self.her_paths_evicted += 1
 
     def _set_masses(self, slots, masses):
         nodes = slots + self._leaf_start
         self._mass[nodes] = masses
-        self._minimum[nodes] = masses
+        self._minimum[nodes] = np.where(np.asarray(masses) > 0, masses, np.inf)
         while nodes[0] > 1:
             nodes = np.unique(nodes // 2)
             left = 2 * nodes
             self._mass[nodes] = self._mass[left] + self._mass[left + 1]
             self._minimum[nodes] = np.minimum(self._minimum[left], self._minimum[left + 1])
 
-    def add_real(self, state, action, reward, next_state, terminal):
+    def add_real(self, state, action, reward, next_state, terminal, *, grasp_success=False):
         """Store one real transition or a batch, including failures."""
         columns = []
         for value, storage in zip((state, action, reward, next_state, terminal), self._data):
@@ -76,27 +113,61 @@ class ReplayBuffer:
             columns.append(array.reshape(-1, *storage.shape[1:]))
         if any(len(column) != len(columns[0]) for column in columns):
             raise ValueError("Real transition columns have different batch sizes.")
-        for transition in zip(*columns):
-            self._append(transition, is_her=False)
+        if isinstance(grasp_success, torch.Tensor):
+            grasp_success = grasp_success.detach().cpu().numpy()
+        successes = np.broadcast_to(np.asarray(grasp_success, dtype=bool).reshape(-1), (len(columns[0]),))
+        for transition, confirmed in zip(zip(*columns), successes):
+            if self._size == self.capacity:
+                if confirmed and self._her_fifo:
+                    self._evict_her_path()
+                    self.real_grasp_evictions += 1
+                else:
+                    self._release([self._real_fifo.popleft()])
+            slots = self._store(transition, 1, is_her=False)
+            self._real_fifo.append(slots[0])
 
-    def add_hindsight(self, paths):
-        """Store complete paths admitted at generation time."""
-        if not paths:
+    def _her_budget(self):
+        num, den = self._fraction.as_integer_ratio()
+        # At least one real slot stays available even if the configured cap is 100%.
+        limit = min(self.capacity - 1, self.capacity * num // den)
+        if num < den:
+            limit = min(limit, self.real_size * num // (den - num))
+        return limit
+
+    def add_hindsight_path(self, path):
+        """Return the number of stored transitions. Admit and evict complete verified paths."""
+        if not path:
+            return 0
+        if any(item.starts_trajectory or item.episode_step != previous.episode_step + 1
+               for previous, item in zip(path, path[1:])):
             return 0
         (states, next_states, rewards, terminals, _), actions = encode_hindsight(
-            paths, "cpu", bounded_actions=True, head_geometry=self.head_geometry)
-        columns = (states, actions, rewards, next_states, terminals)
-        # A confirmed grasp switches phase. Only a true task terminal stops bootstrapping.
-        transitions = zip(*(column.squeeze(1).numpy() for column in columns))
-        for transition in transitions:
-            self._append(transition, is_her=True)
-        return len(states)
+            [path], "cpu", bounded_actions=True, head_geometry=self.head_geometry)
+        columns = tuple(column.squeeze(1).numpy() for column in (states, actions, rewards, next_states, terminals))
+        count = len(path)
+        if len(states) != count or terminals[:-1].any() or not all(np.isfinite(col).all() for col in columns):
+            return 0
+
+        budget = self._her_budget()
+        if count > budget:
+            self.her_paths_rejected_by_cap += 1
+            return 0
+        while self.her_size + count > budget:
+            self._evict_her_path()
+        excess = self._size + count - self.capacity
+        if excess > 0:
+            self._release([self._real_fifo.popleft() for _ in range(excess)])
+        self._her_fifo.append(self._store(columns, count, is_her=True))
+        return count
+
+    def add_hindsight(self, paths):
+        return sum(self.add_hindsight_path(path) for path in paths)
 
     def sample(self, batch_size, device):
-        """Draw uniformly with replacement, including past HER until it is overwritten."""
+        """Draw uniformly with replacement from occupied real and HER slots."""
         if batch_size < 1 or self._size == 0:
             raise ValueError("Sampling requires a positive batch size and a nonempty buffer.")
-        slots = self.rng.integers(self._size, size=batch_size)
+        slots = self._active_slots[self.rng.integers(self._size, size=batch_size)]
         return self._batch(slots, device)
 
     def _batch(self, slots, device):
@@ -128,7 +199,8 @@ class ReplayBuffer:
             td_errors = td_errors.detach().cpu().numpy()
         errors = np.asarray(td_errors, dtype=np.float64).reshape(-1)
         if (slots.ndim != 1 or not np.issubdtype(slots.dtype, np.integer) or len(slots) != len(errors)
-                or np.any(slots < 0) or np.any(slots >= self._size) or not np.isfinite(errors).all()):
+                or np.any(slots < 0) or np.any(slots >= self.capacity) or np.any(self._active_positions[slots] < 0)
+                or not np.isfinite(errors).all()):
             raise ValueError("PER updates require one finite TD error for each valid buffer index.")
         if not len(slots):
             return
