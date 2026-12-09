@@ -128,14 +128,18 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(set(batch[2].tolist()), {-1., 10.})
 
     @unittest.skipUnless(torch.cuda.is_available(), "DDPG integration test requires CUDA")
-    def test_generation_stops_after_inclusive_limit_and_old_her_remains_available(self):
+    def test_per_runs_from_first_update_and_her_generation_stops_at_cutoff(self):
         for limit, fraction, admitted in ((0, .25, 0), (1, .25, 1), (1, .001, 0)):
             with self.subTest(limit=limit, fraction=fraction), tempfile.TemporaryDirectory() as tmp:
                 # Supply the same verified candidate each time the generator is called,
                 # independent of whether the initial random policy happens to grasp.
-                with patch("goal_relabel_trial.train.generate", return_value=grasp_path("place")) as generator:
+                with patch("goal_relabel_trial.train.generate", return_value=grasp_path("place")) as generator, \
+                        patch.object(ReplayBuffer, "sample_prioritized", autospec=True,
+                                     side_effect=ReplayBuffer.sample_prioritized) as per_sample, \
+                        patch.object(ReplayBuffer, "update_priorities", autospec=True,
+                                     side_effect=ReplayBuffer.update_priorities) as write_priorities:
                     main(["--out", tmp, "--steps", "200", "--her-generation-episodes", str(limit),
-                          "--max-her-fraction", str(fraction), "--batch-size", "128", "--seed", "7"])
+                          "--max-her-fraction", str(fraction), "--batch-size", "64", "--seed", "7"])
                 with (Path(tmp) / "her_episodes.jsonl").open(encoding="utf-8") as log:
                     reports = [json.loads(line) for line in log]
                 self.assertGreaterEqual(len(reports), 2)
@@ -152,9 +156,13 @@ class ReplayTests(unittest.TestCase):
                 self.assertEqual(episodes[-1]["her_transitions_added"], 2 * admitted)
                 self.assertEqual(episodes[-1]["her_draws_this_episode"] > 0, bool(admitted))
                 self.assertEqual(episodes[-1]["her_replay_stages"]["grasped"], admitted)
+                self.assertGreater(episodes[0]["updates"], 0)
+                self.assertGreater(episodes[-1]["updates"], episodes[0]["updates"])
                 for row in episodes:
-                    self.assertEqual(row["replay_mode"], "uniform" if row["episode"] <= limit else "per")
-                self.assertGreater(episodes[-1]["per_updates"], 0)
+                    self.assertEqual(row["replay_mode"], "per")
+                    self.assertEqual(row["per_updates"], row["updates"])
+                self.assertEqual(per_sample.call_count, episodes[-1]["updates"])
+                self.assertEqual(write_priorities.call_count, per_sample.call_count)
                 self.assertEqual(load_actor(Path(tmp) / "final.pt").head_geometry, "both")
 
 
