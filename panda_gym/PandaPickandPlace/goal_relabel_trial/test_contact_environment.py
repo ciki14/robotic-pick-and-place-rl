@@ -121,7 +121,7 @@ class ContactTaskTests(unittest.TestCase):
                     self.assertEqual(terminated, step == 3 and not native)
                     self.assertEqual(truncated, step == 3 and native)
 
-    def test_palm_collision_charges_one_penalty_including_at_deadline(self):
+    def test_palm_collision_adds_no_penalty_and_preserves_deadline(self):
         for horizon in (1, 7):
             with self.subTest(horizon=horizon), closing(ContactTask(make_env(native=True), episode_horizon=horizon)) as env:
                 env.reset(seed=42)
@@ -135,7 +135,7 @@ class ContactTaskTests(unittest.TestCase):
                 self.assertEqual(terminated, horizon == 1)
                 self.assertEqual(info["timeout"], horizon == 1)
                 self.assertEqual(info["step_duration"], env.sim.dt)
-                self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt, timeout=horizon == 1) - .05)
+                self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt, timeout=horizon == 1))
                 if terminated:
                     with self.assertRaises(gym.error.ResetNeeded):
                         env.step(action)
@@ -158,7 +158,7 @@ class ContactTaskTests(unittest.TestCase):
                 with patch.object(env, "_inspect", side_effect=sense) as inspect_contact:
                     obs, reward, terminated, _, info = env.step(action)
                     self.assertTrue(info["collision"])
-                    self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt) - .05)
+                    self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt))
                     self.assertFalse(terminated or info["grasp_event"] or info["place_event"] or obs["holding"][0])
                     self.assertEqual(inspect_contact.call_count, env.sim.n_substeps)
                     sequence = iter(("grasp",))
