@@ -1,4 +1,5 @@
 import json
+import signal
 import sys
 import tempfile
 import unittest
@@ -12,7 +13,7 @@ import torch
 TASK_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TASK_DIR))
 
-from ddpg_goal_relabel.agent import Actor, DDPG, load_actor
+from ddpg_goal_relabel.agent import Actor, DDPG, OUNoise, load_actor
 from ddpg_goal_relabel.replay import ReplayBuffer
 from ddpg_goal_relabel.train import main
 from goal_relabel_trial.action_bounds import action_bounds
@@ -38,6 +39,49 @@ def grasp_path(last_event):
 
 
 class ReplayTests(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "DDPG resume test requires CUDA")
+    def test_interrupted_mid_episode_matches_uninterrupted_training(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline, resumed = (Path(tmp) / s for s in ("baseline", "resumed"))
+            options = ["--seed", "7", "--batch-size", "32", "--buffer-size", "128",
+                       "--her-generation-episodes", "2", "--checkpoint-every", "52"]
+            generate = "goal_relabel_trial.train.generate"
+            with patch(generate, return_value=grasp_path("place")):
+                main(["--out", str(baseline), "--max-steps", "210", *options])
+            sample = OUNoise.sample
+            calls = 0
+
+            def interrupt_during_step(noise):
+                nonlocal calls
+                calls += 1
+                if calls == 137:
+                    signal.raise_signal(signal.SIGINT)
+                return sample(noise)
+
+            with patch.object(OUNoise, "sample", interrupt_during_step), patch(generate, return_value=grasp_path("place")):
+                main(["--out", str(resumed), "--max-steps", "180", *options])
+            status = json.loads((resumed / "status.json").read_text())
+            self.assertEqual((status["status"], status["steps"]), ("interrupted", 137))
+            for name in ("progress.jsonl", "her_episodes.jsonl"):
+                with (resumed / name).open("ab") as log:
+                    log.write(b"unfinished row after last durable checkpoint")
+            with patch(generate, return_value=grasp_path("place")):
+                main(["--resume", str(resumed), "--max-steps", "210"])
+            self.assertEqual(json.loads((baseline / "status.json").read_text()),
+                             json.loads((resumed / "status.json").read_text()))
+            for name in ("progress.jsonl", "her_episodes.jsonl"):
+                def rows(directory):
+                    records = [json.loads(line) for line in (directory / name).read_text().splitlines()]
+                    for row in records:
+                        row.pop("elapsed_s", None)
+                    return records
+                self.assertEqual(rows(baseline), rows(resumed))
+            original = torch.load(baseline / "final.pt", map_location="cpu", weights_only=True)
+            continued = torch.load(resumed / "final.pt", map_location="cpu", weights_only=True)
+            for name in ("actor", "critic", "target_actor", "target_critic"):
+                for key in original[name]:
+                    torch.testing.assert_close(original[name][key], continued[name][key], rtol=0, atol=0)
+
     def test_only_task_terminals_stop_bootstrapping_and_uniform_replay_is_reproducible(self):
         def replay():
             buf = ReplayBuffer(8, np.random.default_rng(42), max_her_fraction=.8)

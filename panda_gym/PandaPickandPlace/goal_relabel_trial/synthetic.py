@@ -27,6 +27,7 @@ else:
     from reward_rules import DEFAULT_WEIGHTS, classify_contact, grasp_alignment, inner_pad_links, reward_for_step
 
 
+HER_OBJECT_START = "tabletop"
 GOAL_RADIUS = 0.05
 MAX_ANCHOR_HEIGHT = 0.07  # maximum wrist height above the resting center for tabletop relabelling
 GOAL_HEIGHT_RANGE = 0.20  # native goal range above the resting box center

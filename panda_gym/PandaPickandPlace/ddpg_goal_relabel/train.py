@@ -6,7 +6,7 @@ import math
 import sys
 import time
 from contextlib import ExitStack, closing
-from dataclasses import asdict, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from tempfile import mkdtemp
 
@@ -22,13 +22,19 @@ from ddpg_goal_relabel.replay import DEFAULT_MAX_HER_FRACTION, ReplayBuffer
 from goal_relabel_trial.object_observation import make_env
 from goal_relabel_trial.relative_geometry import HEAD_GEOMETRY_DIMS
 from goal_relabel_trial.reward_rules import DEFAULT_WEIGHTS, RewardWeights
+from goal_relabel_trial.synthetic import HER_OBJECT_START
 from goal_relabel_trial.train import (
     DEFAULT_EPISODE_HORIZON, HER_METRICS,
     HER_STAGE_DEFINITIONS, HIDDEN_SIZES, INPUT_LAYOUT, STATE_DIM, Scene, donor_frame,
     encode, finish_hindsight, write_json,
 )
+from goal_relabel_trial.training_resume import (
+    capture_rng, interrupted, load_resume, log_offset, open_run_log, parse_run_args,
+    restore_rng, restore_scene, run_lock, save_resume, scene_state,
+)
 
 HER_GENERATION_EPISODES = 500
+MAX_TRAINING_STEPS = 409600
 
 
 def save_checkpoint(path, agent, steps, episodes):
@@ -48,6 +54,25 @@ def replay_composition(replay):
             "her_paths_evicted": replay.her_paths_evicted, "her_paths_replaced_by_real_grasp": replay.real_grasp_evictions}
 
 
+@dataclass
+class TrainingProgress:
+    steps: int = 0
+    episodes: int = 0
+    updates: int = 0
+    her_draws: int = 0
+    total_her_draws: int = 0
+    her_transitions: int = 0
+    episode_return: float = 0.0
+    elapsed_s: float = 0.0
+    actor_loss: float | None = None
+    critic_loss: float | None = None
+    natural: dict = field(default_factory=lambda: dict.fromkeys(("reached", "contacted", "grasped", "lifted", "placed"), 0))
+    counts: dict = field(default_factory=lambda: dict.fromkeys(HER_METRICS, 0))
+
+
+TRAINING_COMPONENTS = ("actor", "critic", "target_actor", "target_critic", "actor_optimizer", "critic_optimizer")
+
+
 def train(args):
     device = torch.device(args.device)
     if device.type != "cuda" or not torch.cuda.is_available():
@@ -65,44 +90,82 @@ def train(args):
     agent = DDPG(device, args.actor_lr, args.critic_lr, args.gamma, args.tau, head_geometry=args.head_geometry)
     args.weights = RewardWeights(**{f.name: getattr(args, "weight_" + f.name) for f in fields(RewardWeights)})
     env_id = "PandaPickAndPlaceDense-v3" if args.reward == "dense" else "PandaPickAndPlace-v3"
-    write_json(args.out / "config.json", {
-        **vars(args), "out": str(args.out), "weights": asdict(args.weights), "environment": env_id,
+    config = {
+        **{k: v for k, v in vars(args).items() if k != "resume"}, "out": str(args.out),
+        "weights": asdict(args.weights), "environment": env_id,
         "algorithm": "DDPG", "device_name": torch.cuda.get_device_name(device),
         "observation_layout": INPUT_LAYOUT, "state_dim": STATE_DIM, "encoded_state_dim": agent.actor.encoded_dim,
         "hidden_sizes": HIDDEN_SIZES,
         "episode_horizon": DEFAULT_EPISODE_HORIZON, "training_start": "natural_reset",
-        "her_stage_definitions": HER_STAGE_DEFINITIONS,
+        "her_stage_definitions": HER_STAGE_DEFINITIONS, "her_object_start": HER_OBJECT_START if args.synthetic else None,
         "her_schedule": "Generate through the configured real episode, inclusive, using a fixed path retention probability.",
         "replay_mode": "per",
         "her_retention": "Limit verified HER by its fraction of occupied transition slots. Only a new "
                          "verified HER path or a real confirmed grasp can evict the oldest HER path, as a whole.",
-    })
-    save_checkpoint(args.out / "initial.pt", agent, 0, 0)
-    print(f"DDPG on {torch.cuda.get_device_name(device)} ({device}); saving to {args.out}", flush=True)
-    steps = episodes = updates = her_draws = total_her_draws = her_transitions = 0
-    natural = dict.fromkeys(("reached", "contacted", "grasped", "lifted", "placed"), 0)
-    counts = dict.fromkeys(HER_METRICS, 0)
+    }
+    saved = load_resume(args.out, "DDPG") if args.resume else None
+    run = TrainingProgress(**saved["progress"]) if saved is not None else TrainingProgress()
+    if run.steps > args.steps:
+        raise ValueError(f"--max-steps must be at least the {run.steps} steps already saved.")
+    if saved is not None:
+        for name in TRAINING_COMPONENTS:
+            getattr(agent, name).load_state_dict(saved["agent"][name])
+        replay.load_state_dict(saved["replay"])
+        noise.state[:] = saved["noise_state"]
+        noise.rng.bit_generator.state = saved["noise_rng"]
+    else:
+        save_checkpoint(args.out / "initial.pt", agent, 0, 0)
+    print(f"DDPG on {torch.cuda.get_device_name(device)} ({device}); {run.steps}/{args.steps} steps in {args.out}", flush=True)
     stages = list(HER_STAGE_DEFINITIONS)
-    actor_loss = critic_loss = None
+    committed_steps = run.steps
     try:
         with ExitStack() as stack:
+            stop = stack.enter_context(interrupted())
             env = stack.enter_context(closing(make_env(env_id, weights=args.weights,
                                                       render_mode="human" if args.render else "rgb_array")))
             scene = Scene(env, args.seed, 1)
-            progress = stack.enter_context((args.out / "progress.jsonl").open("x", encoding="utf-8", buffering=1))
-            her_log = (stack.enter_context((args.out / "her_episodes.jsonl").open("x", encoding="utf-8", buffering=1))
+            offsets = {}
+            if saved is not None:
+                restore_scene(scene, saved["scene"])
+                restore_rng(saved["rng"], device)
+                offsets = saved["log_offsets"]
+                del saved
+            progress = stack.enter_context(open_run_log(args.out / "progress.jsonl", offsets.get("progress")))
+            her_log = (stack.enter_context(open_run_log(args.out / "her_episodes.jsonl", offsets.get("her")))
                        if args.synthetic else None)
-            episode_return = 0.0
-            start_time = last_frame = time.monotonic()
-            while steps < args.steps:
+            write_json(args.out / "config.json", config)
+            last_frame = time.monotonic()
+            start_time = last_frame - run.elapsed_s
+
+            def checkpoint():
+                nonlocal committed_steps
+                run.elapsed_s = time.monotonic() - start_time
+                positions = {"progress": log_offset(progress)}
+                if her_log is not None:
+                    positions["her"] = log_offset(her_log)
+                save_resume(args.out, "DDPG", {
+                    "steps": run.steps, "progress": asdict(run), "scene": scene_state(scene),
+                    "agent": {name: getattr(agent, name).state_dict() for name in TRAINING_COMPONENTS},
+                    "replay": replay.state_dict(), "rng": capture_rng(device),
+                    "noise_state": noise.state, "noise_rng": noise.rng.bit_generator.state,
+                    "log_offsets": positions, "her_object_start": config["her_object_start"],
+                })
+                committed_steps = run.steps
+
+            if not args.resume:
+                checkpoint()
+            write_json(args.out / "status.json", {"status": "running", "steps": run.steps,
+                                                  "episodes": run.episodes, "updates": run.updates})
+            while run.steps < args.steps and not stop.requested:
                 # The donor must contain every step from reset for all eligible episodes.
-                keep = args.her_keep_probability if args.synthetic and episodes < args.her_generation_episodes else 0.0
+                keep = args.her_keep_probability if args.synthetic and run.episodes < args.her_generation_episodes else 0.0
                 if keep > 0:
                     before = scene.episode[-1][2] if scene.episode else donor_frame(env, scene.obs)
                 state = encode(scene.obs, head_geometry=args.head_geometry)
                 action = agent.act(state, noise.sample())
                 obs, reward, terminated, truncated, info = env.step(action)
-                steps += 1
+                scene.resume_actions.append(action.copy())
+                run.steps += 1
                 if args.render:
                     time.sleep(max(0.0, last_frame + info["step_duration"] - time.monotonic()))
                     last_frame = time.monotonic()
@@ -116,58 +179,65 @@ def train(args):
                 scene.legal_grasp |= grasp_success
                 scene.measure(obs)
                 scene.obs = obs
-                episode_return += reward
+                run.episode_return += reward
                 ended = terminated or truncated
                 if ended:
-                    episodes += 1
+                    run.episodes += 1
                 if ended and args.synthetic:
                     paths = []
-                    finish_hindsight(scene, steps, args, paths, counts, her_log, episode_number=episodes,
+                    finish_hindsight(scene, run.steps, args, paths, run.counts, her_log, episode_number=run.episodes,
                                      keep_probability=keep, admit_path=replay.add_hindsight_path)
-                    her_transitions += sum(map(len, paths))
+                    run.her_transitions += sum(map(len, paths))
                 if len(replay) >= args.batch_size:
                     batch, sampled_her, indices, weights = replay.sample_prioritized(args.batch_size, args.per_beta, device)
-                    actor_loss, critic_loss, td_errors = agent.update_with_td_errors(batch, weights)
+                    run.actor_loss, run.critic_loss, td_errors = agent.update_with_td_errors(batch, weights)
                     replay.update_priorities(indices, td_errors)
-                    if not math.isfinite(actor_loss) or not math.isfinite(critic_loss):
-                        raise FloatingPointError(f"Nonfinite DDPG loss at step {steps}")
-                    her_draws += sampled_her
-                    total_her_draws += sampled_her
-                    updates += 1
+                    if not math.isfinite(run.actor_loss) or not math.isfinite(run.critic_loss):
+                        raise FloatingPointError(f"Nonfinite DDPG loss at step {run.steps}")
+                    run.her_draws += sampled_her
+                    run.total_her_draws += sampled_her
+                    run.updates += 1
                 if ended:
                     events = {"reached": bool(scene.reached), "contacted": bool(scene.contacted),
                               "grasped": scene.legal_grasp, "lifted": bool(scene.lifted), "placed": bool(info["place_event"])}
                     for name, occurred in events.items():
-                        natural[name] += occurred
-                    milestones = {name: counts[f"her_ppo_{name}_trajectories"] for name in stages}
-                    row = {"steps": steps, "episode": episodes, "reset_seed": scene.seed, "events": events,
-                           "episode_return": episode_return, "timeout": bool(info["timeout"]),
-                           "natural_totals": natural, "updates": updates, "actor_loss": actor_loss, "critic_loss": critic_loss,
-                           "her_keep_probability": keep, "her_draws_this_episode": her_draws,
-                           "replay_mode": "per", "per_updates": updates,
-                           "replay": replay_composition(replay), "her_replay_quota_skipped": counts["her_replay_quota_skipped"],
-                           "total_her_draws": total_her_draws, "her_replay_stages": milestones,
-                           "her_transitions_added": her_transitions, "elapsed_s": round(time.monotonic() - start_time, 2)}
+                        run.natural[name] += occurred
+                    milestones = {name: run.counts[f"her_ppo_{name}_trajectories"] for name in stages}
+                    row = {"steps": run.steps, "episode": run.episodes, "reset_seed": scene.seed, "events": events,
+                           "episode_return": run.episode_return, "timeout": bool(info["timeout"]),
+                           "natural_totals": run.natural, "updates": run.updates,
+                           "actor_loss": run.actor_loss, "critic_loss": run.critic_loss,
+                           "her_keep_probability": keep, "her_draws_this_episode": run.her_draws,
+                           "replay_mode": "per", "per_updates": run.updates, "replay": replay_composition(replay),
+                           "her_replay_quota_skipped": run.counts["her_replay_quota_skipped"],
+                           "total_her_draws": run.total_her_draws, "her_replay_stages": milestones,
+                           "her_transitions_added": run.her_transitions, "elapsed_s": round(time.monotonic() - start_time, 2)}
                     progress.write(json.dumps(row, allow_nan=False) + "\n")
-                    print(f"{steps}/{args.steps} steps, natural grasps/places/episodes "
-                          f"{natural['grasped']}/{natural['placed']}/{episodes}, "
+                    print(f"{run.steps}/{args.steps} steps, natural grasps/places/episodes "
+                          f"{run.natural['grasped']}/{run.natural['placed']}/{run.episodes}, "
                           f"HER replay {'/'.join(stages)} {'/'.join(str(milestones[s]) for s in stages)}, "
-                          f"HER draws this episode {her_draws}, replay {row['replay_mode']}, "
+                          f"HER draws this episode {run.her_draws}, replay {row['replay_mode']}, "
                           f"HER in buffer {replay.her_size}/{len(replay)} ({row['replay']['her_fraction']:.1%})", flush=True)
-                    episode_return, her_draws = 0.0, 0
+                    run.episode_return, run.her_draws = 0.0, 0
                     noise.reset()
-                    if steps < args.steps:
-                        scene.reset()
-                if steps % args.checkpoint_every == 0:
-                    save_checkpoint(args.out / "checkpoint.pt", agent, steps, episodes)
-        save_checkpoint(args.out / "final.pt", agent, steps, episodes)
-        write_json(args.out / "status.json", {"status": "complete", "steps": steps, "episodes": episodes, "updates": updates,
-                   "natural_totals": natural, "her_transitions_added": her_transitions, "total_her_draws": total_her_draws,
-                   "per_updates": updates, "replay": replay_composition(replay),
-                   "her_replay_quota_skipped": counts["her_replay_quota_skipped"]})
+                    scene.reset()
+                if run.steps % args.checkpoint_every == 0:
+                    checkpoint()
+                    save_checkpoint(args.out / "checkpoint.pt", agent, run.steps, run.episodes)
+            if committed_steps != run.steps:
+                checkpoint()
+            complete = run.steps == args.steps
+            save_checkpoint(args.out / ("final.pt" if complete else "checkpoint.pt"), agent, run.steps, run.episodes)
+            write_json(args.out / "status.json", {"status": "complete" if complete else "interrupted",
+                       "steps": run.steps, "episodes": run.episodes, "updates": run.updates, "natural_totals": run.natural,
+                       "her_transitions_added": run.her_transitions, "total_her_draws": run.total_her_draws,
+                       "per_updates": run.updates, "replay": replay_composition(replay),
+                       "her_replay_quota_skipped": run.counts["her_replay_quota_skipped"]})
+            if not complete:
+                print(f'Saved at {run.steps}/{args.steps} steps. Continue with --resume "{args.out}".', flush=True)
     except BaseException as exc:
         write_json(args.out / "status.json", {"status": "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed",
-                   "steps": steps, "episodes": episodes, "updates": updates, "error": repr(exc)})
+                   "steps": run.steps, "last_checkpoint_steps": committed_steps, "error": repr(exc)})
         raise
 
 
@@ -181,7 +251,8 @@ def main(argv=None):
                         help="Fixed probability of retaining each verified HER path before generation stops.")
     parser.add_argument("--her-generation-episodes", "--her-anneal-episodes", type=int, default=HER_GENERATION_EPISODES,
                         help="Generate HER through this real episode, inclusive. Use 0 to disable generation.")
-    parser.add_argument("--steps", type=int, default=409600)
+    parser.add_argument("--steps", "--max-steps", type=int, default=MAX_TRAINING_STEPS,
+                        help="Cumulative real environment step limit, including steps before resuming.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--buffer-size", type=int, default=100000)
@@ -196,13 +267,15 @@ def main(argv=None):
     parser.add_argument("--tau", type=float, default=0.005)
     parser.add_argument("--noise-sigma", type=float, default=0.2, help="OU noise scale in units of the legal half-range.")
     parser.add_argument("--device", default="cuda:0")
-    parser.add_argument("--render", action="store_true", help="Show the training environment in PyBullet.")
+    parser.add_argument("--render", action=argparse.BooleanOptionalAction, default=False,
+                        help="Show the training environment in PyBullet.")
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--resume", type=Path, help="Continue a saved run in this directory.")
     parser.add_argument("--checkpoint-every", type=int, default=10000, help="Real steps between checkpoints.")
     for field in fields(RewardWeights):
         parser.add_argument("--weight-" + field.name, type=float, default=getattr(DEFAULT_WEIGHTS, field.name))
     argv = sys.argv[1:] if argv is None else argv
-    args = parser.parse_args(argv or ["--render"])
+    args = parse_run_args(parser, argv or ["--render"], "DDPG")
     if not args.device.startswith("cuda"):
         parser.error("Training requires a CUDA device.")
     if args.seed < 0 or args.her_generation_episodes < 0 or min(args.steps, args.batch_size, args.buffer_size, args.checkpoint_every) < 1:
@@ -221,12 +294,13 @@ def main(argv=None):
         runs_dir = HERE / "runs"
         runs_dir.mkdir(exist_ok=True)
         args.out = Path(mkdtemp(prefix=f"ddpg_{args.reward}_s{args.seed}_", dir=runs_dir))
-    else:
+    elif not args.resume:
         args.out = args.out.resolve()
-        if args.out.exists() and (not args.out.is_dir() or any(args.out.iterdir())):
-            parser.error("--out must be a new or empty directory.")
+        if args.out.exists() and not args.out.is_dir():
+            parser.error("--out must name a directory.")
         args.out.mkdir(parents=True, exist_ok=True)
-    train(args)
+    with run_lock(args.out, fresh=not args.resume):
+        train(args)
 
 
 if __name__ == "__main__":
