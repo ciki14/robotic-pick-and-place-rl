@@ -59,6 +59,43 @@ class ReplayBuffer:
     def __len__(self):
         return self._size
 
+    def state_dict(self):
+        """Snapshot occupied transitions, slot ownership, priorities, and sampling order."""
+        active = self._active_slots[:self._size].copy()
+        return {
+            "active": active, "columns": [column[active] for column in self._data],
+            "priorities": self._mass[self._leaf_start + active], "max_priority": self._max_mass_seen,
+            "free": np.asarray(self._free, dtype=np.intp), "real_fifo": np.asarray(self._real_fifo, dtype=np.intp),
+            "her_fifo": list(self._her_fifo), "rng": self.rng.bit_generator.state,
+            "her_paths_evicted": self.her_paths_evicted, "real_grasp_evictions": self.real_grasp_evictions,
+            "her_paths_rejected_by_cap": self.her_paths_rejected_by_cap,
+        }
+
+    def load_state_dict(self, state):
+        active = state["active"]
+        if len(active) + len(state["free"]) != self.capacity:
+            raise ValueError("Saved replay buffer capacity differs from the training configuration.")
+        self._size = len(active)
+        self._active_slots[:self._size] = active
+        self._active_positions.fill(-1)
+        self._active_positions[active] = np.arange(self._size)
+        for column, saved in zip(self._data, state["columns"]):
+            column[active] = saved
+        self._real_fifo = deque(state["real_fifo"])
+        self._her_fifo = deque(state["her_fifo"])
+        self._is_her[active] = True
+        self._is_her[state["real_fifo"]] = False
+        self._free = state["free"].tolist()
+        self._mass.fill(0.)
+        self._minimum.fill(np.inf)
+        if len(active):
+            self._set_masses(active, state["priorities"])
+        self._max_mass_seen = state["max_priority"]
+        self.rng.bit_generator.state = state["rng"]
+        self.her_paths_evicted = state["her_paths_evicted"]
+        self.real_grasp_evictions = state["real_grasp_evictions"]
+        self.her_paths_rejected_by_cap = state["her_paths_rejected_by_cap"]
+
     @property
     def her_size(self):
         return self._size - self.real_size

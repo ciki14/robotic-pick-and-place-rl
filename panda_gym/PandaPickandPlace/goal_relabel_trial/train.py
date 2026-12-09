@@ -34,16 +34,20 @@ if __package__:
     from .episode_clock import DEFAULT_EPISODE_HORIZON, episode_progress
     from .relative_geometry import HEAD_GEOMETRY_DIMS, relative_head_features
     from .reward_rules import DEFAULT_WEIGHTS, RewardWeights
-    from .synthetic import GOAL_RADIUS, generate
+    from .synthetic import GOAL_RADIUS, HER_OBJECT_START, generate
+    from . import training_resume as resume_io
 else:
     from action_bounds import (ARM_STEP_METERS, GRIPPER_STEP_METERS, HER_BOUND_ROUNDOFF, MAX_APERTURE, WORKSPACE_HIGH,
                                WORKSPACE_LOW, action_bounds, bounds_numpy)
     from episode_clock import DEFAULT_EPISODE_HORIZON, episode_progress
     from relative_geometry import HEAD_GEOMETRY_DIMS, relative_head_features
     from reward_rules import DEFAULT_WEIGHTS, RewardWeights
-    from synthetic import GOAL_RADIUS, generate
+    from synthetic import GOAL_RADIUS, HER_OBJECT_START, generate
+    import training_resume as resume_io
 
 HERE = Path(__file__).resolve().parent
+
+MAX_TRAINING_STEPS = 409600  # Total real environment steps when running this file without arguments.
 
 HER_MAX_PROBABILITY = 1.0  # 第一个真实回合中，每条合格 HER 轨迹的保留概率（0 到 1）。
 
@@ -192,6 +196,7 @@ class Scene:
         return PLACE if self.obs["holding"][0] else PICK
 
     def reset(self):
+        resume_io.reset_scene_physics(self)
         while True:
             seed = self.next_seed
             self.obs, info = self.env.reset(seed=seed)
@@ -200,6 +205,7 @@ class Scene:
                 break
         self.seed = seed
         self.episode = []
+        self.resume_actions = []
         self.episode_start_step = self.env.episode_steps
         self.initial_hand = self.obs["observation"][:3].copy()
         self.initial_cube = self.obs["achieved_goal"].copy()
