@@ -1,0 +1,53 @@
+"""Expose the manipulated box's body-frame collision dimensions in Gym observations."""
+
+import gymnasium as gym
+import numpy as np
+import panda_gym  # Registers the Panda environments.
+import pybullet
+from numbers import Integral
+
+if __package__:
+    from .contact_environment import ContactTask
+    from .episode_clock import DEFAULT_EPISODE_HORIZON, EpisodeProgressObservation
+    from .reward_rules import DEFAULT_WEIGHTS
+else:
+    from contact_environment import ContactTask
+    from episode_clock import DEFAULT_EPISODE_HORIZON, EpisodeProgressObservation
+    from reward_rules import DEFAULT_WEIGHTS
+
+
+def full_box_size(sim):
+    shapes = sim.physics_client.getCollisionShapeData(sim._bodies_idx["object"], -1)
+    if len(shapes) != 1 or shapes[0][2] != pybullet.GEOM_BOX:
+        raise ValueError("The manipulated body must have a single base-link box collision shape.")
+    # PyBullet reports full side lengths for GEOM_BOX; world-frame AABBs vary with rotation.
+    size = np.asarray(shapes[0][3], dtype=np.float32)
+    if size.shape != (3,) or not np.isfinite(size).all() or np.any(size <= 0):
+        raise ValueError(f"Invalid body-frame box dimensions in metres: {size}")
+    return size
+
+
+class ObjectSizeObservation(EpisodeProgressObservation):
+    def __init__(self, env, episode_horizon=None):
+        super().__init__(env, episode_horizon)
+        self.observation_space = gym.spaces.Dict({
+            **self.observation_space.spaces,
+            "object_size": gym.spaces.Box(0, np.inf, shape=(3,), dtype=np.float32),
+        })
+
+    def observation(self, observation):
+        return {**super().observation(observation), "object_size": full_box_size(self.unwrapped.sim)}
+
+
+def make_env(env_id="PandaPickAndPlace-v3", *, weights=DEFAULT_WEIGHTS, native=False, render_mode="rgb_array",
+             observe_holding=False, episode_horizon=DEFAULT_EPISODE_HORIZON):
+    """Create the contact task or a native task with optional grasp sensing."""
+    if isinstance(episode_horizon, bool) or not isinstance(episode_horizon, Integral) or episode_horizon < 1:
+        raise ValueError("episode_horizon must be a positive number of actions.")
+    episode_horizon = int(episode_horizon)
+    renderer = "OpenGL" if render_mode == "human" else "Tiny"
+    base = gym.make(env_id, max_episode_steps=episode_horizon, render_mode=render_mode, renderer=renderer)
+    env = ObjectSizeObservation(base, episode_horizon)
+    if native and not observe_holding:
+        return env
+    return ContactTask(env, weights=weights, dense=env_id == "PandaPickAndPlaceDense-v3", observe_only=native)
