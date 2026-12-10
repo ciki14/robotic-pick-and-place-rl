@@ -48,6 +48,7 @@ class ReplayBuffer:
             np.empty(capacity, dtype=bool),
         )
         self._is_her = np.empty(capacity, dtype=bool)
+        self._is_demo = np.zeros(capacity, dtype=bool)
         self._real_fifo = deque()
         self._her_fifo = deque()  # Each entry owns every physical slot of a single successful path.
         self.protect_her = protect_her
@@ -72,6 +73,7 @@ class ReplayBuffer:
             "priorities": self._mass[self._leaf_start + active], "max_priority": self._max_mass_seen,
             "free": np.asarray(self._free, dtype=np.intp), "real_fifo": np.asarray(self._real_fifo, dtype=np.intp),
             "her_fifo": list(self._her_fifo), "rng": self.rng.bit_generator.state,
+            "demo_slots": active[self._is_demo[active]],
             "insertion_order": None if self.protect_her else self._insertion_order[active],
             "her_paths_evicted": self.her_paths_evicted, "real_grasp_evictions": self.real_grasp_evictions,
             "her_paths_rejected_by_cap": self.her_paths_rejected_by_cap,
@@ -97,6 +99,8 @@ class ReplayBuffer:
         self._her_fifo = deque(state["her_fifo"])
         self._is_her[active] = True
         self._is_her[state["real_fifo"]] = False
+        self._is_demo.fill(False)
+        self._is_demo[state.get("demo_slots", [])] = True
         self._free = state["free"].tolist()
         self._mass.fill(0.)
         self._minimum.fill(np.inf)
@@ -116,11 +120,21 @@ class ReplayBuffer:
     def real_size(self):
         return len(self._real_fifo)
 
-    def _store(self, columns, count, is_her):
+    @property
+    def demo_size(self):
+        """Number of real transitions whose action came from the pick controller."""
+        return int(np.count_nonzero(self._is_demo))
+
+    def count_demo_draws(self, slots):
+        """Count scripted actions in a sampled batch, including repeated draws."""
+        return int(np.count_nonzero(self._is_demo[slots]))
+
+    def _store(self, columns, count, is_her, *, demo=False):
         slots = np.fromiter((self._free.pop() for _ in range(count)), dtype=np.intp, count=count)
         for storage, values in zip(self._data, columns):
             storage[slots] = values
         self._is_her[slots] = is_her
+        self._is_demo[slots] = demo
         if not self.protect_her:
             self._insertion_order[slots] = self._next_order
             self._next_order += 1
@@ -138,6 +152,7 @@ class ReplayBuffer:
             self._active_slots[position] = last_slot
             self._active_positions[last_slot] = position
             self._active_positions[slot] = -1
+            self._is_demo[slot] = False
             self._free.append(slot)
         self._set_masses(np.asarray(slots), 0.0)
 
@@ -174,8 +189,8 @@ class ReplayBuffer:
             self._mass[nodes] = self._mass[left] + self._mass[left + 1]
             self._minimum[nodes] = np.minimum(self._minimum[left], self._minimum[left + 1])
 
-    def add_real(self, state, action, reward, next_state, terminal, *, grasp_success=False):
-        """Store one real transition or a batch, including failures."""
+    def add_real(self, state, action, reward, next_state, terminal, *, grasp_success=False, demo=False):
+        """Store real transitions; demo marks actions executed by the scripted pick controller."""
         columns = []
         for value, storage in zip((state, action, reward, next_state, terminal), self._data):
             if isinstance(value, torch.Tensor):
@@ -187,9 +202,12 @@ class ReplayBuffer:
         if isinstance(grasp_success, torch.Tensor):
             grasp_success = grasp_success.detach().cpu().numpy()
         successes = np.broadcast_to(np.asarray(grasp_success, dtype=bool).reshape(-1), (len(columns[0]),))
-        for transition, confirmed in zip(zip(*columns), successes):
+        if isinstance(demo, torch.Tensor):
+            demo = demo.detach().cpu().numpy()
+        demonstrations = np.broadcast_to(np.asarray(demo, dtype=bool).reshape(-1), (len(columns[0]),))
+        for transition, confirmed, scripted in zip(zip(*columns), successes, demonstrations):
             self._make_room(1, real_grasp=confirmed)
-            slots = self._store(transition, 1, is_her=False)
+            slots = self._store(transition, 1, is_her=False, demo=scripted)
             self._real_fifo.append(slots[0])
 
     def _her_budget(self):

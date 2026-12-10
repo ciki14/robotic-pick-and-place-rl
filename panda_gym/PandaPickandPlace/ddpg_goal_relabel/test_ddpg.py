@@ -44,9 +44,9 @@ class ReplayTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             baseline, resumed = (Path(tmp) / s for s in ("baseline", "resumed"))
             options = ["--seed", "7", "--batch-size", "32", "--buffer-size", "128",
-                       "--her-generation-episodes", "2", "--checkpoint-every", "52"]
+                       "--her-generation-episodes", "2", "--checkpoint-every", "52", "--pick-demo-probability", "0"]
             generate = "ddpg_goal_relabel.hindsight.generate"
-            with patch(generate, return_value=grasp_path("place")[:1]):
+            with patch(generate, side_effect=AssertionError("RLfD must not synthesize pick data")):
                 main(["--out", str(baseline), "--max-steps", "210", *options])
             sample = OUNoise.sample
             calls = 0
@@ -58,14 +58,14 @@ class ReplayTests(unittest.TestCase):
                     signal.raise_signal(signal.SIGINT)
                 return sample(noise)
 
-            with patch.object(OUNoise, "sample", interrupt_during_step), patch(generate, return_value=grasp_path("place")[:1]):
+            with patch.object(OUNoise, "sample", interrupt_during_step), patch(generate, side_effect=AssertionError):
                 main(["--out", str(resumed), "--max-steps", "180", *options])
             status = json.loads((resumed / "status.json").read_text())
             self.assertEqual((status["status"], status["steps"]), ("interrupted", 137))
             for name in ("progress.jsonl", "her_episodes.jsonl"):
                 with (resumed / name).open("ab") as log:
                     log.write(b"unfinished row after last durable checkpoint")
-            with patch(generate, return_value=grasp_path("place")[:1]):
+            with patch(generate, side_effect=AssertionError):
                 main(["--resume", str(resumed), "--max-steps", "210"])
             self.assertEqual(json.loads((baseline / "status.json").read_text()),
                              json.loads((resumed / "status.json").read_text()))
@@ -173,18 +173,26 @@ class ReplayTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "DDPG integration test requires CUDA")
     def test_per_runs_from_first_update_and_her_generation_stops_at_cutoff(self):
+        terminal = grasp_path("place")[-1]
+        for obs in (terminal.obs, terminal.next_obs):
+            obs["desired_goal"][0] = .052
+        terminal.next_obs["observation"][[0, 7]] = .006
+        terminal.next_obs["achieved_goal"][0] = .006
+        terminal.action[0] = .12
         for limit, fraction, admitted in ((0, .25, 0), (1, .25, 1), (1, .001, 0)):
             with self.subTest(limit=limit, fraction=fraction), tempfile.TemporaryDirectory() as tmp:
                 # Supply the same verified candidate each time the generator is called,
                 # independent of whether the initial random policy happens to grasp.
-                with patch("ddpg_goal_relabel.hindsight.generate", return_value=grasp_path("place")[:1]) as generator, \
+                with patch("ddpg_goal_relabel.hindsight.future_place_paths",
+                           return_value=[([terminal], 1, 5, .04)]) as generator, \
+                        patch("ddpg_goal_relabel.hindsight.generate", side_effect=AssertionError), \
                         patch.object(ReplayBuffer, "sample_prioritized", autospec=True,
                                      side_effect=ReplayBuffer.sample_prioritized) as per_sample, \
                         patch.object(ReplayBuffer, "update_priorities", autospec=True,
                                      side_effect=ReplayBuffer.update_priorities) as write_priorities:
                     main(["--out", tmp, "--steps", "200", "--her-generation-episodes", str(limit),
                           "--max-her-fraction", str(fraction), "--batch-size", "64", "--seed", "7",
-                          "--aligned-start-probability", "0"])
+                          "--aligned-start-probability", "0", "--pick-demo-probability", "0"])
                 with (Path(tmp) / "her_episodes.jsonl").open(encoding="utf-8") as log:
                     reports = [json.loads(line) for line in log]
                 self.assertGreaterEqual(len(reports), 2)
@@ -192,7 +200,7 @@ class ReplayTests(unittest.TestCase):
                 for row in reports:
                     self.assertEqual(row["generation_attempted"], row["episode_number"] <= limit)
                     self.assertEqual(row["keep_probability"], float(row["episode_number"] <= limit))
-                    self.assertEqual(row["pick_keep_probability"], row["keep_probability"])
+                    self.assertEqual(row["pick_keep_probability"], 0.)
                     self.assertEqual(row["place_keep_probability"], row["keep_probability"])
                     self.assertEqual(row["generated"], row["episode_number"] <= limit)
                     used = sum(path["used_for_training"] for path in row["trajectories"])
@@ -201,9 +209,10 @@ class ReplayTests(unittest.TestCase):
                 with (Path(tmp) / "progress.jsonl").open(encoding="utf-8") as log:
                     episodes = [json.loads(line) for line in log]
                 self.assertEqual(episodes[-1]["her_transitions_added"], admitted)
-                self.assertEqual(episodes[-1]["her_pick_prefix_transitions"], admitted)
+                self.assertEqual(episodes[-1]["her_pick_prefix_transitions"], 0)
+                self.assertEqual(episodes[-1]["her_future_place_transitions"], admitted)
                 self.assertEqual(episodes[-1]["her_draws_this_episode"] > 0, bool(admitted))
-                self.assertEqual(episodes[-1]["her_replay_stages"]["grasped"], admitted)
+                self.assertEqual(episodes[-1]["her_replay_stages"]["placed"], admitted)
                 self.assertGreater(episodes[0]["updates"], 0)
                 self.assertGreater(episodes[-1]["updates"], episodes[0]["updates"])
                 for row in episodes:
