@@ -80,6 +80,7 @@ class TrainingResumeTests(unittest.TestCase):
         parser.add_argument("--weight-pick-collision", type=float, default=5.)
         parser.add_argument("--aligned-hold-closed-probability", type=float, default=.5)
         parser.add_argument("--protect-her-buffer", action=argparse.BooleanOptionalAction, default=True)
+        parser.add_argument("--protect-demo-buffer", action=argparse.BooleanOptionalAction, default=True)
         parser.set_defaults(release_penalty_mode="off_target_release")
         parser.add_argument("--her-pick-keep-probability", type=float, default=1.)
         parser.add_argument("--her-pick-filter-jitter", action=argparse.BooleanOptionalAction, default=True)
@@ -97,6 +98,9 @@ class TrainingResumeTests(unittest.TestCase):
             self.assertIsNone(args.weight_drop)
             self.assertEqual((args.weight_pick_collision, args.aligned_hold_closed_probability,
                               args.protect_her_buffer), (0., 0., True))
+            self.assertFalse(args.protect_demo_buffer)
+            opted_in = resume.parse_run_args(parser, ["--resume", tmp, "--protect-demo-buffer"], "DDPG")
+            self.assertTrue(opted_in.protect_demo_buffer)
             self.assertEqual(args.release_penalty_mode, "fall")
             self.assertEqual(args.her_pick_keep_probability, 1.)
             self.assertFalse(args.her_pick_filter_jitter)
@@ -107,6 +111,16 @@ class TrainingResumeTests(unittest.TestCase):
             with patch.object(parser, "error", side_effect=ValueError) as error, self.assertRaises(ValueError):
                 resume.parse_run_args(parser, ["--resume", tmp, "--seed", "8"], "DDPG")
             self.assertIn("--seed", error.call_args.args[0])
+
+            config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+            config.update(protect_demo_buffer=True, protect_her_buffer=False)
+            (directory / "config.json").write_text(json.dumps(config), encoding="utf-8")
+            args = resume.parse_run_args(parser, ["--resume", tmp], "DDPG")
+            self.assertTrue(args.protect_demo_buffer)
+            self.assertFalse(args.protect_her_buffer)
+            args = resume.parse_run_args(parser, ["--resume", tmp, "--no-protect-demo-buffer"], "DDPG")
+            self.assertFalse(args.protect_demo_buffer)
+            self.assertFalse(args.protect_her_buffer)
 
     def test_rng_and_interrupt_handler_are_restored(self):
         state = resume.capture_rng("cpu")

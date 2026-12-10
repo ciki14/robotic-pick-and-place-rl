@@ -16,7 +16,7 @@ DEFAULT_MAX_HER_FRACTION = 0.25
 
 class ReplayBuffer:
     def __init__(self, capacity, rng, *, alpha=0.6, epsilon=1e-6, head_geometry="none",
-                 max_her_fraction=DEFAULT_MAX_HER_FRACTION, protect_her=True):
+                 max_her_fraction=DEFAULT_MAX_HER_FRACTION, protect_her=True, protect_demo=True):
         if capacity < 1:
             raise ValueError("Replay capacity must be positive.")
         self.capacity = capacity
@@ -28,6 +28,11 @@ class ReplayBuffer:
         self.her_paths_evicted = 0
         self.real_grasp_evictions = 0
         self.her_paths_rejected_by_cap = 0
+        self.demo_evictions = 0
+        self.demo_replaced_by_real_grasp = 0
+        self.demo_replaced_by_her = 0
+        self.real_rejected_by_protection = 0
+        self.demo_rejected_by_protection = 0
         self.head_geometry = head_geometry
         state_dim = STATE_DIM + HEAD_GEOMETRY_DIMS[head_geometry]
         if not 0 <= alpha <= 1 or not 0 < epsilon < np.inf:
@@ -49,11 +54,12 @@ class ReplayBuffer:
         )
         self._is_her = np.empty(capacity, dtype=bool)
         self._is_demo = np.zeros(capacity, dtype=bool)
-        self._real_fifo = deque()
+        self._ordinary_fifo = deque()
+        self._demo_fifo = deque()
         self._her_fifo = deque()  # Each entry owns every physical slot of a single successful path.
         self.protect_her = protect_her
-        # Cross-source age matters only when an ordinary real transition may evict HER.
-        self._insertion_order = None if protect_her else np.empty(capacity, dtype=np.int64)
+        self.protect_demo = protect_demo
+        self._insertion_order = np.empty(capacity, dtype=np.int64)
         self._next_order = 0
         self._free = list(reversed(range(capacity)))
         # A dense list of occupied slots supports uniform sampling even after
@@ -68,39 +74,53 @@ class ReplayBuffer:
     def state_dict(self):
         """Snapshot occupied transitions, slot ownership, priorities, and sampling order."""
         active = self._active_slots[:self._size].copy()
+        real = active[~self._is_her[active]]
+        real_fifo = real[np.argsort(self._insertion_order[real])]
         return {
             "active": active, "columns": [column[active] for column in self._data],
             "priorities": self._mass[self._leaf_start + active], "max_priority": self._max_mass_seen,
-            "free": np.asarray(self._free, dtype=np.intp), "real_fifo": np.asarray(self._real_fifo, dtype=np.intp),
+            "free": np.asarray(self._free, dtype=np.intp), "real_fifo": real_fifo,
             "her_fifo": list(self._her_fifo), "rng": self.rng.bit_generator.state,
             "demo_slots": active[self._is_demo[active]],
-            "insertion_order": None if self.protect_her else self._insertion_order[active],
+            "insertion_order": self._insertion_order[active],
             "her_paths_evicted": self.her_paths_evicted, "real_grasp_evictions": self.real_grasp_evictions,
             "her_paths_rejected_by_cap": self.her_paths_rejected_by_cap,
+            "demo_evictions": self.demo_evictions, "demo_replaced_by_real_grasp": self.demo_replaced_by_real_grasp,
+            "demo_replaced_by_her": self.demo_replaced_by_her,
+            "real_rejected_by_protection": self.real_rejected_by_protection,
+            "demo_rejected_by_protection": self.demo_rejected_by_protection,
         }
 
     def load_state_dict(self, state):
         active = state["active"]
         if len(active) + len(state["free"]) != self.capacity:
             raise ValueError("Saved replay buffer capacity differs from the training configuration.")
-        if not self.protect_her:
-            order = state.get("insertion_order")
-            if order is None or len(order) != len(active):
-                raise ValueError("Global FIFO requires a checkpoint saved with HER protection disabled.")
+        real_fifo = np.asarray(state["real_fifo"], dtype=np.intp)
+        self._her_fifo = deque(state["her_fifo"])
+        order = state.get("insertion_order")
+        if order is None:
+            # Old protected-HER checkpoints recorded the two FIFO orders separately.
+            # Keep each order and give those historical HER paths precedence across sources.
+            for age, path in enumerate(self._her_fifo):
+                self._insertion_order[path] = age
+            self._insertion_order[real_fifo] = len(self._her_fifo) + np.arange(len(real_fifo))
+        else:
+            if len(order) != len(active):
+                raise ValueError("Saved insertion order does not match the occupied replay slots.")
             self._insertion_order[active] = order
-            self._next_order = int(np.max(order, initial=-1)) + 1
+        self._next_order = int(np.max(self._insertion_order[active], initial=-1)) + 1
         self._size = len(active)
         self._active_slots[:self._size] = active
         self._active_positions.fill(-1)
         self._active_positions[active] = np.arange(self._size)
         for column, saved in zip(self._data, state["columns"]):
             column[active] = saved
-        self._real_fifo = deque(state["real_fifo"])
-        self._her_fifo = deque(state["her_fifo"])
         self._is_her[active] = True
-        self._is_her[state["real_fifo"]] = False
+        self._is_her[real_fifo] = False
         self._is_demo.fill(False)
         self._is_demo[state.get("demo_slots", [])] = True
+        self._demo_fifo = deque(real_fifo[self._is_demo[real_fifo]])
+        self._ordinary_fifo = deque(real_fifo[~self._is_demo[real_fifo]])
         self._free = state["free"].tolist()
         self._mass.fill(0.)
         self._minimum.fill(np.inf)
@@ -111,6 +131,11 @@ class ReplayBuffer:
         self.her_paths_evicted = state["her_paths_evicted"]
         self.real_grasp_evictions = state["real_grasp_evictions"]
         self.her_paths_rejected_by_cap = state["her_paths_rejected_by_cap"]
+        self.demo_evictions = state.get("demo_evictions", 0)
+        self.demo_replaced_by_real_grasp = state.get("demo_replaced_by_real_grasp", 0)
+        self.demo_replaced_by_her = state.get("demo_replaced_by_her", 0)
+        self.real_rejected_by_protection = state.get("real_rejected_by_protection", 0)
+        self.demo_rejected_by_protection = state.get("demo_rejected_by_protection", 0)
 
     @property
     def her_size(self):
@@ -118,12 +143,12 @@ class ReplayBuffer:
 
     @property
     def real_size(self):
-        return len(self._real_fifo)
+        return len(self._ordinary_fifo) + len(self._demo_fifo)
 
     @property
     def demo_size(self):
         """Number of real transitions whose action came from the pick controller."""
-        return int(np.count_nonzero(self._is_demo))
+        return len(self._demo_fifo)
 
     def count_demo_draws(self, slots):
         """Count scripted actions in a sampled batch, including repeated draws."""
@@ -135,9 +160,8 @@ class ReplayBuffer:
             storage[slots] = values
         self._is_her[slots] = is_her
         self._is_demo[slots] = demo
-        if not self.protect_her:
-            self._insertion_order[slots] = self._next_order
-            self._next_order += 1
+        self._insertion_order[slots] = self._next_order
+        self._next_order += 1
         self._active_slots[self._size:self._size + count] = slots
         self._active_positions[slots] = np.arange(self._size, self._size + count)
         self._size += count
@@ -160,24 +184,50 @@ class ReplayBuffer:
         self._release(self._her_fifo.popleft())
         self.her_paths_evicted += 1
 
-    def _make_room(self, count, *, real_grasp=False):
+    def _oldest_victim(self, real_grasp, incoming_her):
+        her = self._her_fifo[0][0] if self._her_fifo else None
+        demo = self._demo_fifo[0] if self._demo_fifo else None
+        if self.protect_demo and demo is not None and (real_grasp or incoming_her):
+            if self.protect_her and her is not None and self._insertion_order[her] < self._insertion_order[demo]:
+                return "her"
+            return "demo"
+        if real_grasp and self.protect_her and her is not None:
+            return "her"
+        # With protection disabled, both real sources rejoin the ordinary global FIFO.
+        eligible = []
+        if self._ordinary_fifo:
+            eligible.append((self._insertion_order[self._ordinary_fifo[0]], "ordinary"))
+        if not self.protect_demo and demo is not None:
+            eligible.append((self._insertion_order[demo], "demo"))
+        if not self.protect_her and her is not None:
+            eligible.append((self._insertion_order[her], "her"))
+        return min(eligible)[1] if eligible else None
+
+    def _make_room(self, count, *, real_grasp=False, incoming_her=False):
         excess = self._size + count - self.capacity
         real_slots = []
         while excess > 0:
-            evict_her = real_grasp and bool(self._her_fifo)
-            if not self.protect_her and self._her_fifo:
-                first_her = self._her_fifo[0][0]
-                evict_her = (not self._real_fifo or
-                             self._insertion_order[first_her] < self._insertion_order[self._real_fifo[0]])
-            if evict_her:
+            source = self._oldest_victim(real_grasp, incoming_her)
+            if source is None:
+                # Only a single unconfirmed real step can be blocked: verified HER has
+                # already passed its entire-path quota and may replace protected demos.
+                return False
+            if source == "her":
                 excess -= len(self._her_fifo[0])
                 self._evict_her_path()
                 self.real_grasp_evictions += int(real_grasp)
             else:
-                real_slots.append(self._real_fifo.popleft())
+                if source == "demo":
+                    real_slots.append(self._demo_fifo.popleft())
+                    self.demo_evictions += 1
+                    self.demo_replaced_by_real_grasp += int(real_grasp)
+                    self.demo_replaced_by_her += int(incoming_her)
+                else:
+                    real_slots.append(self._ordinary_fifo.popleft())
                 excess -= 1
         if real_slots:
             self._release(real_slots)
+        return True
 
     def _set_masses(self, slots, masses):
         nodes = slots + self._leaf_start
@@ -190,7 +240,7 @@ class ReplayBuffer:
             self._minimum[nodes] = np.minimum(self._minimum[left], self._minimum[left + 1])
 
     def add_real(self, state, action, reward, next_state, terminal, *, grasp_success=False, demo=False):
-        """Store real transitions; demo marks actions executed by the scripted pick controller."""
+        """Store real transitions and return the number admitted, including failed scripted attempts."""
         columns = []
         for value, storage in zip((state, action, reward, next_state, terminal), self._data):
             if isinstance(value, torch.Tensor):
@@ -205,10 +255,16 @@ class ReplayBuffer:
         if isinstance(demo, torch.Tensor):
             demo = demo.detach().cpu().numpy()
         demonstrations = np.broadcast_to(np.asarray(demo, dtype=bool).reshape(-1), (len(columns[0]),))
+        admitted = 0
         for transition, confirmed, scripted in zip(zip(*columns), successes, demonstrations):
-            self._make_room(1, real_grasp=confirmed)
+            if not self._make_room(1, real_grasp=confirmed):
+                self.real_rejected_by_protection += 1
+                self.demo_rejected_by_protection += int(scripted)
+                continue
             slots = self._store(transition, 1, is_her=False, demo=scripted)
-            self._real_fifo.append(slots[0])
+            (self._demo_fifo if scripted else self._ordinary_fifo).append(slots[0])
+            admitted += 1
+        return admitted
 
     def _her_budget(self):
         num, den = self._fraction.as_integer_ratio()
@@ -273,7 +329,7 @@ class ReplayBuffer:
             return 0
         while self.her_size + count > budget:
             self._evict_her_path()
-        self._make_room(count)
+        self._make_room(count, incoming_her=True)
         self._her_fifo.append(self._store(columns, count, is_her=True))
         return count
 
