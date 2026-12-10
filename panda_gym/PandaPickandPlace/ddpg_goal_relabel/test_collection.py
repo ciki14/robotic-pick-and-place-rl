@@ -62,6 +62,7 @@ class CollectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(DDPG, "act", request_open_while_lifting):
             baseline, restored, free = [Path(tmp) / s for s in ("baseline", "restored", "free")]
             options = ["--seed", "7", "--aligned-start-probability", "1", "--batch-size", "16",
+                       "--pick-demo-probability", "0",
                        "--buffer-size", "32", "--her-generation-episodes", "0", "--episode-horizon", "7",
                        "--max-her-fraction", ".8", "--her-pick-keep-probability", "0",
                        "--her-place-generation-episodes", "1"]
@@ -106,13 +107,14 @@ class CollectionTests(unittest.TestCase):
                       if path["kind"] == "real_carry_future_goal" and path["used_for_training"]]
             self.assertEqual(len(placed), 1)
             self.assertTrue(placed[0]["place"])
-            pick_only = Path(tmp) / "pick_only"
-            main(["--out", str(pick_only), "--steps", "4", "--seed", "7", "--batch-size", "16",
+            no_place = Path(tmp) / "no_place"
+            main(["--out", str(no_place), "--steps", "4", "--seed", "7", "--batch-size", "16",
                   "--buffer-size", "32", "--aligned-start-probability", "1", "--aligned-hold-closed-probability", "1",
-                  "--her-place-keep-probability", "0"])
-            pick_episode = load_resume(pick_only, "DDPG")["scene"]["episode"]
-            self.assertTrue(any(start["holding"][0] for start, _, _ in pick_episode))
-            self.assertTrue(all(not end.get("_carry_substeps") for _, _, end in pick_episode))
+                  "--her-pick-keep-probability", "0", "--her-place-keep-probability", "0",
+                  "--pick-demo-probability", "0"])
+            snapshot = load_resume(no_place, "DDPG")
+            self.assertTrue(snapshot["scene"]["obs"]["holding"][0])
+            self.assertEqual(snapshot["scene"]["episode"], [])
 
     @unittest.skipUnless(torch.cuda.is_available(), "DDPG resume requires CUDA")
     def test_older_checkpoints_keep_collection_and_reward_rules_on_each_resume(self):
@@ -126,7 +128,7 @@ class CollectionTests(unittest.TestCase):
                          "weight_pick_collision", "her_pick_prefixes_per_episode", "her_future_goals_per_carry",
                          "noise_theta", "release_penalty_mode", "her_pick_keep_probability", "her_place_keep_probability",
                          "her_pick_generation_episodes", "her_place_generation_episodes"):
-                del config[name]
+                config.pop(name, None)
             (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
             checkpoint = load_resume(path, "DDPG")
             del checkpoint["her_strategy"]

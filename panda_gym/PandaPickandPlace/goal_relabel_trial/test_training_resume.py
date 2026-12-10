@@ -83,6 +83,8 @@ class TrainingResumeTests(unittest.TestCase):
         parser.set_defaults(release_penalty_mode="off_target_release")
         parser.add_argument("--her-pick-keep-probability", type=float, default=1.)
         parser.add_argument("--her-pick-filter-jitter", action=argparse.BooleanOptionalAction, default=True)
+        parser.add_argument("--pick-demo-probability", type=float, default=.1)
+        parser.add_argument("--pick-demo-max-grasps", type=int, default=10)
         parser.add_argument("--her-place-generation-episodes", type=int)
         with TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -98,6 +100,7 @@ class TrainingResumeTests(unittest.TestCase):
             self.assertEqual(args.release_penalty_mode, "fall")
             self.assertEqual(args.her_pick_keep_probability, 1.)
             self.assertFalse(args.her_pick_filter_jitter)
+            self.assertEqual((args.pick_demo_probability, args.pick_demo_max_grasps), (0., 0))
             self.assertIsNone(args.her_place_generation_episodes)
             args = resume.parse_run_args(parser, ["--resume", tmp, "--max-steps", "51"], "DDPG")
             self.assertEqual(args.steps, 51)

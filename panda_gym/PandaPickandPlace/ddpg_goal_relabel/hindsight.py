@@ -119,8 +119,10 @@ def pick_jitter_stats(checked=0, rejected=0):
 
 def finish_ddpg_hindsight(scene, completed, args, counts, log, *, episode_number, pick_keep, place_keep, replay):
     """Apply the DDPG generation cutoff and quota to each complete pick or real-carry path."""
+    demo_selected = getattr(scene, "pick_demo_selected", getattr(scene, "start_kind", None) == "demo")
     if not (pick_keep or place_keep):
         record_skipped_hindsight(scene, completed, episode_number, counts, log,
+                                 source_pick_demo_selected=demo_selected,
                                  pick_keep_probability=pick_keep, place_keep_probability=place_keep,
                                  her_pick_prefix_trajectories=0, her_pick_prefix_transitions=0, **pick_jitter_stats())
         return 0
@@ -165,6 +167,7 @@ def finish_ddpg_hindsight(scene, completed, args, counts, log, *, episode_number
                       keep_probability=args.her_keep_probability, pick_keep_probability=pick_keep,
                       place_keep_probability=place_keep, generation_attempted=True,
                       source_start_kind=getattr(scene, "start_kind", "natural"),
+                      source_pick_demo_selected=demo_selected,
                       source_aligned_start_probability=getattr(scene, "start_probability", 0.0),
                       source_hold_closed_selected=getattr(scene, "hold_closed_selected", False))
 
