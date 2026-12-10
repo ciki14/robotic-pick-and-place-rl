@@ -62,8 +62,9 @@ class CollectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(DDPG, "act", request_open_while_lifting):
             baseline, restored, free = [Path(tmp) / s for s in ("baseline", "restored", "free")]
             options = ["--seed", "7", "--aligned-start-probability", "1", "--batch-size", "16",
-                       "--buffer-size", "32", "--her-generation-episodes", "1", "--episode-horizon", "7",
-                       "--max-her-fraction", ".8", "--her-pick-prefixes-per-episode", "0"]
+                       "--buffer-size", "32", "--her-generation-episodes", "0", "--episode-horizon", "7",
+                       "--max-her-fraction", ".8", "--her-pick-keep-probability", "0",
+                       "--her-place-generation-episodes", "1"]
             for path, chance, steps in ((baseline, 1, 4), (restored, 1, 2), (free, 0, 4)):
                 main(["--out", str(path), "--steps", str(steps), "--aligned-hold-closed-probability", str(chance),
                       *options])
@@ -100,10 +101,18 @@ class CollectionTests(unittest.TestCase):
             report = json.loads((restored / "her_episodes.jsonl").read_text())
             self.assertEqual(report["source_steps"], 7)
             self.assertTrue(report["source_hold_closed_selected"])
+            self.assertEqual((report["pick_keep_probability"], report["place_keep_probability"]), (0., 1.))
             placed = [path for path in report["trajectories"]
                       if path["kind"] == "real_carry_future_goal" and path["used_for_training"]]
             self.assertEqual(len(placed), 1)
             self.assertTrue(placed[0]["place"])
+            pick_only = Path(tmp) / "pick_only"
+            main(["--out", str(pick_only), "--steps", "4", "--seed", "7", "--batch-size", "16",
+                  "--buffer-size", "32", "--aligned-start-probability", "1", "--aligned-hold-closed-probability", "1",
+                  "--her-place-keep-probability", "0"])
+            pick_episode = load_resume(pick_only, "DDPG")["scene"]["episode"]
+            self.assertTrue(any(start["holding"][0] for start, _, _ in pick_episode))
+            self.assertTrue(all(not end.get("_carry_substeps") for _, _, end in pick_episode))
 
     @unittest.skipUnless(torch.cuda.is_available(), "DDPG resume requires CUDA")
     def test_older_checkpoints_keep_collection_and_reward_rules_on_each_resume(self):
@@ -115,7 +124,8 @@ class CollectionTests(unittest.TestCase):
             config = json.loads((path / "config.json").read_text())
             for name in ("her_strategy", "aligned_hold_closed_probability", "protect_her_buffer",
                          "weight_pick_collision", "her_pick_prefixes_per_episode", "her_future_goals_per_carry",
-                         "noise_theta"):
+                         "noise_theta", "release_penalty_mode", "her_pick_keep_probability", "her_place_keep_probability",
+                         "her_pick_generation_episodes", "her_place_generation_episodes"):
                 del config[name]
             (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
             checkpoint = load_resume(path, "DDPG")
@@ -132,6 +142,10 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual(config["aligned_hold_closed_probability"], 0.)
             self.assertEqual(config["weight_pick_collision"], 0.)
             self.assertTrue(config["protect_her_buffer"])
+            self.assertEqual(config["release_penalty_mode"], "fall")
+            self.assertEqual((config["her_pick_keep_probability"], config["her_place_keep_probability"]), (1., 1.))
+            self.assertIsNone(config["her_pick_generation_episodes"])
+            self.assertIsNone(config["her_place_generation_episodes"])
 
 
 if __name__ == "__main__":

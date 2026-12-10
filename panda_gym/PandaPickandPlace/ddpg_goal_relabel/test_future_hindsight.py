@@ -10,13 +10,14 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ddpg_goal_relabel.hindsight import finish_ddpg_hindsight, future_place_paths
+from ddpg_goal_relabel.hindsight import finish_ddpg_hindsight, future_place_paths, stage_keep_probabilities
 from ddpg_goal_relabel.replay import ReplayBuffer
 from ddpg_goal_relabel.train import record_donor_step
 from goal_relabel_trial.action_bounds import bounds_numpy
 from goal_relabel_trial.aligned_reset import try_aligned_start
 from goal_relabel_trial.object_observation import make_env
 from goal_relabel_trial.reward_rules import DEFAULT_WEIGHTS, reward_for_step
+from goal_relabel_trial.synthetic import SyntheticTransition
 from goal_relabel_trial.train import HER_METRICS, donor_frame, encode
 
 
@@ -47,6 +48,47 @@ def donor():
 
 
 class FutureHindsightTests(unittest.TestCase):
+    def test_stage_probabilities_use_independent_inclusive_cutoffs_and_caps(self):
+        args = SimpleNamespace(synthetic=True, her_keep_probability=.5, her_generation_episodes=4,
+                               her_pick_keep_probability=.25, her_pick_generation_episodes=None,
+                               her_place_keep_probability=.75, her_place_generation_episodes=6,
+                               her_pick_prefixes_per_episode=2, her_future_goals_per_carry=1)
+        self.assertEqual(stage_keep_probabilities(args, 4), (.125, .375))
+        self.assertEqual(stage_keep_probabilities(args, 5), (0., .375))
+        self.assertEqual(stage_keep_probabilities(args, 6), (0., .375))
+        self.assertEqual(stage_keep_probabilities(args, 7), (0., 0.))
+        args.her_pick_generation_episodes, args.her_place_generation_episodes = 2, 0
+        self.assertEqual(stage_keep_probabilities(args, 2), (.125, 0.))
+        self.assertEqual(stage_keep_probabilities(args, 3), (0., 0.))
+        args.her_pick_prefixes_per_episode = 0
+        self.assertEqual(stage_keep_probabilities(args, 1), (0., 0.))
+        args.synthetic, args.her_future_goals_per_carry, args.her_place_generation_episodes = False, 2, 10
+        self.assertEqual(stage_keep_probabilities(args, 1), (0., 0.))
+
+    def test_disabled_stages_skip_generation_and_only_enabled_paths_reach_replay(self):
+        source = donor()
+        start, action, held = source[0]
+        close = SyntheticTransition("grasp", start, action, held, 10., True, "grasp", .04, 1, False, True)
+        scene = SimpleNamespace(episode=source, episode_start_step=0, seed=18,
+                                env=SimpleNamespace(episode_horizon=100))
+        args = SimpleNamespace(reward="sparse", weights=DEFAULT_WEIGHTS, her_keep_probability=1.,
+                               her_pick_prefixes_per_episode=1, her_future_goals_per_carry=1)
+        # With this donor seed the first two schedule draws are 0.277 and 0.296.
+        cases = ((0., 0., 0, 0), (0., 1., 0, 1), (1., 0., 1, 0), (1., 1., 1, 1),
+                 (.1, .9, 0, 1), (.9, .1, 1, 0))
+        for pick, place, expected_pick, expected_place in cases:
+            with self.subTest(pick=pick, place=place):
+                counts = dict.fromkeys(HER_METRICS, 0)
+                replay = ReplayBuffer(64, np.random.default_rng(42), max_her_fraction=1.)
+                with patch("ddpg_goal_relabel.hindsight.generate", return_value=[close]) as pick_generator, \
+                        patch("ddpg_goal_relabel.hindsight.future_place_paths", wraps=future_place_paths) as place_generator:
+                    added = finish_ddpg_hindsight(scene, 3, args, counts, None, episode_number=1,
+                                                  pick_keep=pick, place_keep=place, replay=replay)
+                self.assertEqual((pick_generator.called, place_generator.called), (bool(pick), bool(place)))
+                self.assertEqual(counts.get("her_pick_prefix_trajectories", 0), expected_pick)
+                self.assertEqual(counts.get("her_future_place_trajectories", 0), expected_place)
+                self.assertEqual(added, replay.her_size)
+
     def test_real_bullet_rerun_at_future_goal_reproduces_her_samples(self):
         rng = Mock()
         rng.choice.return_value = [-1]
@@ -144,14 +186,14 @@ class FutureHindsightTests(unittest.TestCase):
         scene = SimpleNamespace(episode=source, episode_start_step=0, seed=18,
                                 start_kind="aligned", hold_closed_selected=True,
                                 env=SimpleNamespace(episode_horizon=100))
-        args = SimpleNamespace(reward="sparse", weights=DEFAULT_WEIGHTS,
+        args = SimpleNamespace(reward="sparse", weights=DEFAULT_WEIGHTS, her_keep_probability=1.,
                                her_pick_prefixes_per_episode=2, her_future_goals_per_carry=1)
         for admit in (False, True):
             replay = ReplayBuffer(64, np.random.default_rng(42), max_her_fraction=float(admit))
             counts, log = dict.fromkeys(HER_METRICS, 0), io.StringIO()
             with patch("ddpg_goal_relabel.hindsight.generate", return_value=[]) as generated:
                 written = finish_ddpg_hindsight(scene, 4, args, counts, log, episode_number=1,
-                                                keep_probability=1., replay=replay)
+                                                pick_keep=1., place_keep=1., replay=replay)
             self.assertEqual(generated.call_args.kwargs["max_place_steps"], 0)
             report = json.loads(log.getvalue())
             self.assertEqual(report["training_trajectories"], int(admit))

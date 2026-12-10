@@ -14,9 +14,11 @@ import numpy as np
 import torch
 
 if __package__:
+    from .reward_rules import LEGACY_RELEASE_PENALTY_MODE
     from .run_lock import run_lock
     from .synthetic import HER_OBJECT_START
 else:
+    from reward_rules import LEGACY_RELEASE_PENALTY_MODE
     from run_lock import run_lock
     from synthetic import HER_OBJECT_START
 
@@ -50,7 +52,10 @@ def parse_run_args(parser, argv, algorithm):
         saved["weight_drop"] = None
     # Keep historical replay rewards and the collection policy consistent on resume.
     for name, old_value in (("weight_pick_collision", 0.0), ("aligned_hold_closed_probability", 0.0),
-                            ("protect_her_buffer", True), ("noise_theta", 0.15), ("episode_horizon", 100)):
+                            ("protect_her_buffer", True), ("noise_theta", 0.15), ("episode_horizon", 100),
+                            ("release_penalty_mode", LEGACY_RELEASE_PENALTY_MODE),
+                            ("her_pick_keep_probability", 1.0), ("her_place_keep_probability", 1.0),
+                            ("her_pick_generation_episodes", None), ("her_place_generation_episodes", None)):
         if name in vars(args) and name not in config:
             saved[name] = old_value
     args = parser.parse_args(argv, namespace=argparse.Namespace(**saved))
@@ -171,7 +176,7 @@ def restore_scene(scene, saved):
     for i, action in enumerate(actions):
         obs, _, terminated, truncated, info = scene.env.step(action)
         scene.grasp_events += int(info["grasp_event"])
-        scene.drop_events += int(info["drop_event"])
+        scene.drop_events += int(info.get("drop_event_count", info["drop_event"]))
         if (terminated or truncated) and i != len(actions) - 1:
             raise ValueError(f"Episode {saved['seed']} ended early during checkpoint reconstruction.")
     for key, expected in saved["obs"].items():

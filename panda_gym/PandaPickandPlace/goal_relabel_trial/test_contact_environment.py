@@ -230,11 +230,12 @@ class ContactTaskTests(unittest.TestCase):
             self.assertEqual(info["step_duration"], env.sim.dt)
             self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt))
 
-    def test_table_release_regrasp_and_airborne_fall(self):
+    def test_table_and_airborne_releases_under_current_and_historical_rewards(self):
         # A supported release, a second physical pinch, then a release in mid-air.
-        for legacy in (False, True):
-            weights = RewardWeights(drop=None if legacy else 15.)
-            with self.subTest(legacy=legacy), closing(make_env(weights=weights)) as env:
+        for mode, weight, table_drops, total_grasps, total_drops in (
+                ("off_target_release", 15., 1, 2, 2), ("fall", 15., 0, 2, 1), ("fall", None, 0, 1, 0)):
+            weights = RewardWeights(drop=weight)
+            with self.subTest(mode=mode, weight=weight), closing(make_env(weights=weights, release_penalty_mode=mode)) as env:
                 obs, _ = env.reset(seed=42)
                 env.unwrapped.task.goal = np.array([-.13, -.13, .19])
                 teacher = Teacher()
@@ -242,6 +243,7 @@ class ContactTaskTests(unittest.TestCase):
 
                 def step(action):
                     nonlocal obs
+                    held_before = bool(obs["holding"][0])
                     action = np.asarray(action, dtype=np.float32)
                     obs, reward, terminated, truncated, info = env.step(action)
                     self.assertFalse(terminated or truncated)
@@ -249,10 +251,12 @@ class ContactTaskTests(unittest.TestCase):
                         grasps.append(reward)
                     if info["drop_event"]:
                         drops.append(reward)
+                    if mode == "off_target_release":
+                        self.assertEqual(info["drop_event_count"], int(held_before and not obs["holding"][0]))
                     self.assertAlmostEqual(reward, reward_for_step(action, info["step_duration"],
                                            collision=info["collision"], pick_collision=info["pick_collision"],
                                            grasp=info["grasp_event"],
-                                           dropped=info["drop_event"], weights=weights))
+                                           dropped=info["drop_event_count"], weights=weights))
 
                 def acquire():
                     for _ in range(25):
@@ -267,7 +271,7 @@ class ContactTaskTests(unittest.TestCase):
                 for _ in range(14):
                     step([0., 0., 0., 1.])
                 self.assertFalse(obs["holding"][0])
-                self.assertEqual((len(grasps), len(drops)), (1, 0))
+                self.assertEqual((len(grasps), len(drops)), (1, table_drops))
                 acquire()
                 for _ in range(6):
                     step([0., 0., .5, -1.])
@@ -276,9 +280,55 @@ class ContactTaskTests(unittest.TestCase):
                 for _ in range(14):
                     step([0., 0., 0., 1.])
                 self.assertFalse(obs["holding"][0])
-                self.assertEqual((len(grasps), len(drops)), (1, 0) if legacy else (2, 1))
-                if not legacy:
+                self.assertEqual((len(grasps), len(drops)), (total_grasps, total_drops))
+                if drops:
                     self.assertLess(grasps[-1] + drops[0], 0.)
+
+    def test_release_uses_goal_tolerance_at_loss_in_three_dimensions(self):
+        # A slip on the first substep can reach the goal before a legal held placement.
+        with closing(make_env()) as env:
+            task = env.unwrapped.task
+            radius = task.distance_threshold
+            for distance, cost in ((radius - .001, 0.), (radius, 15.), (radius + .001, 15.)):
+                with self.subTest(distance=distance):
+                    env.reset(seed=42)
+                    env.holding = True
+                    task.goal = np.zeros(3)
+
+                    def slip(closing):
+                        env.holding = False
+                        return "clear", False
+
+                    action = np.zeros(4, dtype=np.float32)
+                    with patch.object(env, "_inspect", side_effect=slip), \
+                            patch.object(task, "get_achieved_goal", return_value=np.array([0., 0., distance])):
+                        _, reward, terminated, truncated, info = env.step(action)
+                        self.assertEqual(info["drop_event"], bool(cost))
+                        self.assertFalse(terminated or truncated or info["place_event"])
+                        self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt) - cost)
+                        _, reward, _, _, info = env.step(action)
+                        self.assertFalse(info["drop_event"])
+                        self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt))
+
+    def test_two_separate_losses_in_one_action_are_each_charged_once(self):
+        with closing(make_env()) as env:
+            env.reset(seed=42)
+            task = env.unwrapped.task
+            sequence = iter(("grasp", "clear", "grasp", "clear"))
+
+            def regrasp_and_slip(closing):
+                event = next(sequence, "clear")
+                env.holding = event == "grasp"
+                return event, env.holding
+
+            action = np.array([0., 0., 0., -1.], dtype=np.float32)
+            with patch.object(env, "_inspect", side_effect=regrasp_and_slip), \
+                    patch.object(task, "is_success", return_value=False):
+                _, reward, terminated, truncated, info = env.step(action)
+            self.assertTrue(info["drop_event"])
+            self.assertEqual(info["drop_event_count"], 2)
+            self.assertFalse(terminated or truncated or info["holding"] or info["grasp_event"])
+            self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt) - 30.)
 
     def test_dense_distance_and_user_weights_use_executed_time(self):
         weights = RewardWeights(arm=2.0, gripper=3.0, time=4.0, distance=1.7)

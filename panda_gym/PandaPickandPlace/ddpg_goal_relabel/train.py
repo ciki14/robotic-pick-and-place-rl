@@ -18,12 +18,12 @@ if str(HERE.parent) not in sys.path:
     sys.path.insert(0, str(HERE.parent))
 
 from ddpg_goal_relabel.agent import DDPG, OUNoise
-from ddpg_goal_relabel.hindsight import finish_ddpg_hindsight
+from ddpg_goal_relabel.hindsight import finish_ddpg_hindsight, stage_keep_probabilities
 from ddpg_goal_relabel.replay import DEFAULT_MAX_HER_FRACTION, ReplayBuffer
 from goal_relabel_trial.action_bounds import bounds_numpy
 from goal_relabel_trial.object_observation import make_env
 from goal_relabel_trial.relative_geometry import HEAD_GEOMETRY_DIMS
-from goal_relabel_trial.reward_rules import RewardWeights
+from goal_relabel_trial.reward_rules import DEFAULT_RELEASE_PENALTY_MODE, RewardWeights
 from goal_relabel_trial.synthetic import HER_OBJECT_START
 from goal_relabel_trial.train import (
     DEFAULT_EPISODE_HORIZON, HER_METRICS,
@@ -43,6 +43,8 @@ DEFAULTS = {
     "aligned_start_probability": 0.5, "aligned_start_anneal_episodes": 500,
     "aligned_hold_closed_probability": 0.5,  # Per verified aligned reset, after a real grasp.
     "synthetic": True, "her_keep_probability": 1.0, "her_generation_episodes": HER_GENERATION_EPISODES,
+    "her_pick_keep_probability": 1.0, "her_place_keep_probability": 1.0,
+    "her_pick_generation_episodes": None, "her_place_generation_episodes": None,
     "her_pick_prefixes_per_episode": 2, "her_future_goals_per_carry": 1,
     "max_her_fraction": DEFAULT_MAX_HER_FRACTION, "protect_her_buffer": True,
     "steps": MAX_TRAINING_STEPS, "episode_horizon": DEFAULT_EPISODE_HORIZON,
@@ -169,7 +171,9 @@ def train(args):
         "hidden_sizes": HIDDEN_SIZES,
         "training_start": training_start(args),
         "her_stage_definitions": HER_STAGE_DEFINITIONS, "her_object_start": HER_OBJECT_START if args.synthetic else None,
-        "her_schedule": "Generate through the configured real episode, inclusive, using a fixed path retention probability.",
+        "her_schedule": ("Pick and place each use an inclusive episode cutoff and multiply their retention "
+                         "probability by her_keep_probability." if her_strategy == "pick_prefix_future_place" else
+                         "Generate through the configured real episode, inclusive, with one retention probability."),
         "her_strategy": her_strategy,
         "replay_mode": "per",
         "her_retention": ("Whole paths, capped by fraction of occupied slots. Only verified HER or a real grasp "
@@ -199,6 +203,7 @@ def train(args):
         with ExitStack() as stack:
             stop = stack.enter_context(interrupted())
             env = stack.enter_context(closing(make_env(env_id, weights=args.weights, episode_horizon=args.episode_horizon,
+                                                      release_penalty_mode=args.release_penalty_mode,
                                                       render_mode="human" if args.render else "rgb_array")))
             scene = Scene(env, args.seed, 1, aligned_start_probability=args.aligned_start_probability,
                           aligned_start_anneal_episodes=args.aligned_start_anneal_episodes)
@@ -235,12 +240,16 @@ def train(args):
                 checkpoint()
             write_json(args.out / "status.json", {"status": "running", "steps": run.steps,
                                                   "episodes": run.episodes, "updates": run.updates})
+            real_future = her_strategy == "pick_prefix_future_place"
+            pick_keep = place_keep = 0.0
             while run.steps < args.steps and not stop.requested:
                 # The donor must contain every step from reset for all eligible episodes.
-                keep = args.her_keep_probability if args.synthetic and run.episodes < args.her_generation_episodes else 0.0
-                real_future = her_strategy == "pick_prefix_future_place"
-                env.record_carry_substeps = bool(real_future and keep > 0 and args.her_future_goals_per_carry > 0
-                                                 and scene.obs["holding"][0])
+                if real_future:
+                    pick_keep, place_keep = stage_keep_probabilities(args, run.episodes + 1)
+                    keep = args.her_keep_probability if pick_keep or place_keep else 0.0
+                else:
+                    keep = args.her_keep_probability if args.synthetic and run.episodes < args.her_generation_episodes else 0.0
+                env.record_carry_substeps = bool(place_keep and scene.obs["holding"][0])
                 if keep > 0:
                     before = donor_frame(env, scene.obs)
                 state = encode(scene.obs, head_geometry=args.head_geometry)
@@ -255,13 +264,13 @@ def train(args):
                     last_frame = time.monotonic()
                 grasp_success = scene.record_events(obs, info)
                 run.grasp_events += int(info["grasp_event"])
-                run.drop_events += int(info["drop_event"])
+                run.drop_events += int(info.get("drop_event_count", info["drop_event"]))
                 run.pick_collisions += int(info["pick_collision"])
                 run.episode_pick_collisions += int(info["pick_collision"])
                 replay.add_real(state, action, reward, encode(obs, head_geometry=args.head_geometry), terminated,
                                 grasp_success=grasp_success)
                 if keep > 0:
-                    record_donor_step(scene, before, action, obs, info, terminated, truncated, real_future=real_future)
+                    record_donor_step(scene, before, action, obs, info, terminated, truncated, real_future=bool(place_keep))
                 scene.measure(obs)
                 scene.obs = obs
                 run.episode_return += reward
@@ -273,7 +282,7 @@ def train(args):
                     if real_future:
                         run.her_transitions += finish_ddpg_hindsight(
                             scene, run.steps, args, run.counts, her_log, episode_number=run.episodes,
-                            keep_probability=keep, replay=replay)
+                            pick_keep=pick_keep, place_keep=place_keep, replay=replay)
                     else:
                         paths = []
                         finish_hindsight(scene, run.steps, args, paths, run.counts, her_log, episode_number=run.episodes,
@@ -312,6 +321,8 @@ def train(args):
                            "total_her_draws": run.total_her_draws, "her_replay_stages": milestones,
                            "her_transitions_added": run.her_transitions, **hindsight_totals(run.counts),
                            "elapsed_s": round(time.monotonic() - start_time, 2)}
+                    if real_future:
+                        row.update(her_pick_keep_probability=pick_keep, her_place_keep_probability=place_keep)
                     progress.write(json.dumps(row, allow_nan=False) + "\n")
                     print(f"{run.steps}/{args.steps} steps, natural grasps/places/episodes "
                           f"{run.natural['grasped']}/{run.natural['placed']}/{run.natural['episodes']}, "
@@ -339,7 +350,8 @@ def train(args):
                        "aligned_totals": run.aligned, "total_grasp_events": run.grasp_events,
                        "hold_closed_selected_episodes": run.hold_closed_selected_episodes,
                        "total_forced_hold_steps": run.forced_hold_steps, "total_pick_collisions": run.pick_collisions,
-                       "total_drop_events": run.drop_events, "event_counts_from_step": run.event_counts_from_step,
+                       "total_drop_events": run.drop_events, "release_penalty_mode": args.release_penalty_mode,
+                       "event_counts_from_step": run.event_counts_from_step,
                        "her_transitions_added": run.her_transitions, "total_her_draws": run.total_her_draws,
                        **hindsight_totals(run.counts),
                        "per_updates": run.updates, "replay": replay_composition(replay),
@@ -366,7 +378,12 @@ def main(argv=None):
     parser.add_argument("--her-keep-probability", "--her-max-probability", type=float,
                         help="Fixed probability of retaining each verified HER path before generation stops.")
     parser.add_argument("--her-generation-episodes", "--her-anneal-episodes", type=int,
-                        help="Generate HER through this real episode, inclusive. Use 0 to disable generation.")
+                        help="Default last real episode for HER, inclusive. A stage may set its own cutoff.")
+    for stage in ("pick", "place"):
+        parser.add_argument(f"--her-{stage}-keep-probability", type=float,
+                            help=f"Multiply global retention by this {stage} probability. 0 disables this source.")
+        parser.add_argument(f"--her-{stage}-generation-episodes", type=int,
+                            help=f"Override the inclusive cutoff for {stage} HER. 0 disables this source.")
     parser.add_argument("--her-pick-prefixes-per-episode", type=int,
                         help="Maximum number of verified pick prefixes generated from a real episode.")
     parser.add_argument("--her-future-goals-per-carry", type=int,
@@ -396,7 +413,7 @@ def main(argv=None):
     parser.add_argument("--checkpoint-every", type=int, help="Real steps between checkpoints.")
     for field in fields(RewardWeights):
         parser.add_argument("--weight-" + field.name.replace("_", "-"), type=float)
-    parser.set_defaults(**DEFAULTS)
+    parser.set_defaults(**DEFAULTS, release_penalty_mode=DEFAULT_RELEASE_PENALTY_MODE)
     argv = sys.argv[1:] if argv is None else argv
     args = parse_run_args(parser, argv or ["--render"], "DDPG")
     if (not 0 <= args.aligned_start_probability <= 1 or not 0 <= args.aligned_hold_closed_probability <= 1
@@ -410,11 +427,14 @@ def main(argv=None):
         parser.error("Use positive training counts and a nonnegative seed and HER generation limit.")
     if args.batch_size > args.buffer_size:
         parser.error("--batch-size exceeds --buffer-size.")
+    if any(n is not None and n < 0 for n in (args.her_pick_generation_episodes, args.her_place_generation_episodes)):
+        parser.error("Use nonnegative pick and place HER generation cutoffs.")
     if not 0 <= args.max_her_fraction <= 1:
         parser.error("--max-her-fraction must be in [0, 1].")
     if not 0 <= args.per_alpha <= 1 or not 0 <= args.per_beta <= 1 or not 0 < args.per_epsilon < math.inf:
         parser.error("Use PER alpha and beta in [0, 1] and a finite positive epsilon.")
-    if not 0 <= args.her_keep_probability <= 1 or not 0 <= args.gamma <= 1 or not 0 < args.tau <= 1:
+    if (not all(0 <= p <= 1 for p in (args.her_keep_probability, args.her_pick_keep_probability,
+                                      args.her_place_keep_probability, args.gamma)) or not 0 < args.tau <= 1):
         parser.error("Use probabilities and gamma in [0, 1], and tau in (0, 1].")
     if not all(math.isfinite(x) and x > 0 for x in (args.actor_lr, args.critic_lr)):
         parser.error("Use finite positive learning rates.")

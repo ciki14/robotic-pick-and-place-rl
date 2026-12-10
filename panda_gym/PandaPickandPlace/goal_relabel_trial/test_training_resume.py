@@ -80,6 +80,9 @@ class TrainingResumeTests(unittest.TestCase):
         parser.add_argument("--weight-pick-collision", type=float, default=5.)
         parser.add_argument("--aligned-hold-closed-probability", type=float, default=.5)
         parser.add_argument("--protect-her-buffer", action=argparse.BooleanOptionalAction, default=True)
+        parser.set_defaults(release_penalty_mode="off_target_release")
+        parser.add_argument("--her-pick-keep-probability", type=float, default=1.)
+        parser.add_argument("--her-place-generation-episodes", type=int)
         with TemporaryDirectory() as tmp:
             directory = Path(tmp)
             (directory / "config.json").write_text(json.dumps({"algorithm": "DDPG", "steps": 41,
@@ -91,6 +94,9 @@ class TrainingResumeTests(unittest.TestCase):
             self.assertIsNone(args.weight_drop)
             self.assertEqual((args.weight_pick_collision, args.aligned_hold_closed_probability,
                               args.protect_her_buffer), (0., 0., True))
+            self.assertEqual(args.release_penalty_mode, "fall")
+            self.assertEqual(args.her_pick_keep_probability, 1.)
+            self.assertIsNone(args.her_place_generation_episodes)
             args = resume.parse_run_args(parser, ["--resume", tmp, "--max-steps", "51"], "DDPG")
             self.assertEqual(args.steps, 51)
             with patch.object(parser, "error", side_effect=ValueError) as error, self.assertRaises(ValueError):
