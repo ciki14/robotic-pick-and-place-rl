@@ -12,11 +12,11 @@ from goal_relabel_trial.train import hindsight_episode_report, record_hindsight,
 
 
 def _real_carries(episode, start_step):
-    """Split at releases, interruptions, and episode boundaries. Old donors without proof are ineligible."""
+    """Yield physically continuous holding segments and their observed grasp step, if available."""
     grasp_step = None
     carry = []
     for step, (before, action, after) in enumerate(episode, start_step + 1):
-        complete = (grasp_step is not None and before["holding"][0] and after["holding"][0]
+        complete = (before["holding"][0] and after["holding"][0]
                     and after.get("_carry_continuous", False) and after.get("_carry_substeps")
                     and not after.get("_drop_event") and not after.get("_collision"))
         if complete:
@@ -211,7 +211,8 @@ def finish_ddpg_hindsight(scene, completed, args, counts, log, *, episode_number
             report["trajectories"].append({
                 "kind": "real_carry_future_goal", "used_for_training": admission == "admitted",
                 "admission": admission, "transitions": len(path), "stage_steps": stages,
-                "source_grasp_step": grasp_step, "goal_source_step": goal_step,
+                "source_grasp_step": grasp_step, "source_carry_start_step": path[0].episode_step,
+                "goal_source_step": goal_step,
                 "goal_source_elapsed_s": float(goal_time), "first_hit_elapsed_s": float(last.elapsed_s),
                 "initial_hand_xyz": first["observation"][:3].tolist(),
                 "initial_box_xyz": first["achieved_goal"].tolist(), "goal_xyz": first["desired_goal"].tolist(),
