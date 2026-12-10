@@ -53,7 +53,7 @@ DEFAULTS = {
     "her_pick_filter_jitter": True, "her_pick_jitter_window_steps": DEFAULT_JITTER_WINDOW_STEPS,
     "her_pick_jitter_min_excursion": DEFAULT_JITTER_MIN_EXCURSION,
     "her_pick_jitter_max_net_ratio": DEFAULT_JITTER_MAX_NET_RATIO,
-    "max_her_fraction": DEFAULT_MAX_HER_FRACTION, "protect_her_buffer": True,
+    "max_her_fraction": DEFAULT_MAX_HER_FRACTION, "protect_her_buffer": True, "protect_demo_buffer": True,
     "steps": MAX_TRAINING_STEPS, "episode_horizon": DEFAULT_EPISODE_HORIZON,
     "seed": 42, "batch_size": 128, "buffer_size": 100000,
     "per_alpha": 0.6, "per_beta": 0.4, "per_epsilon": 1e-6,
@@ -150,6 +150,11 @@ def save_checkpoint(path, agent, steps, episodes, episode_horizon, her_strategy)
 def replay_composition(replay):
     return {"real_transitions": replay.real_size, "her_transitions": replay.her_size,
             "demo_transitions": replay.demo_size,
+            "protect_demo_buffer": replay.protect_demo, "protect_her_buffer": replay.protect_her,
+            "demo_evictions": replay.demo_evictions, "demo_replaced_by_real_grasp": replay.demo_replaced_by_real_grasp,
+            "demo_replaced_by_her": replay.demo_replaced_by_her,
+            "real_rejected_by_protection": replay.real_rejected_by_protection,
+            "demo_rejected_by_protection": replay.demo_rejected_by_protection,
             "her_fraction": replay.her_size / len(replay) if len(replay) else 0.0,
             "her_paths_evicted": replay.her_paths_evicted, "her_paths_replaced_by_real_grasp": replay.real_grasp_evictions}
 
@@ -219,7 +224,8 @@ def train(args):
     replay_seed, noise_seed = np.random.SeedSequence(args.seed).spawn(2)
     replay = ReplayBuffer(args.buffer_size, np.random.default_rng(replay_seed), alpha=args.per_alpha,
                           epsilon=args.per_epsilon, head_geometry=args.head_geometry,
-                          max_her_fraction=args.max_her_fraction, protect_her=args.protect_her_buffer)
+                          max_her_fraction=args.max_her_fraction, protect_her=args.protect_her_buffer,
+                          protect_demo=args.protect_demo_buffer)
     noise = OUNoise(noise_seed, sigma=args.noise_sigma, theta=args.noise_theta)
     agent = DDPG(device, args.actor_lr, args.critic_lr, args.gamma, args.tau, head_geometry=args.head_geometry)
     args.weights = RewardWeights(**{f.name: getattr(args, "weight_" + f.name) for f in fields(RewardWeights)})
@@ -246,6 +252,9 @@ def train(args):
         "her_pick_jitter_rejection_rate_definition": "Jitter rejections divided by physically verified pick "
                                                     "candidates actually screened, before scheduling and replay quota.",
         "replay_mode": "per",
+        "demo_retention": ("At capacity only a physical grasp transition or admitted HER can replace a "
+                           "scripted transition." if args.protect_demo_buffer else
+                           "Scripted transitions follow regular real-transition eviction."),
         "her_retention": ("Whole paths, capped by fraction of occupied slots. Only verified HER or a real grasp "
                           "can evict the oldest HER path." if args.protect_her_buffer else
                           "Whole paths, capped by fraction of occupied slots. Real transitions can also evict "
@@ -496,6 +505,8 @@ def main(argv=None):
                         help="Chance per aligned start to keep the jaws closing while a real grasp is held.")
     parser.add_argument("--protect-her-buffer", "--protect-her", action=argparse.BooleanOptionalAction,
                         help="Require a new verified HER path or real grasp to evict a HER path at capacity.")
+    parser.add_argument("--protect-demo-buffer", action=argparse.BooleanOptionalAction,
+                        help="Require a verified HER path or a real grasp transition to replace a scripted transition.")
     parser.add_argument("--head-geometry", choices=tuple(HEAD_GEOMETRY_DIMS),
                         help="Relative position and/or orientation features concatenated at the action head.")
     parser.add_argument("--synthetic", action=argparse.BooleanOptionalAction,
