@@ -48,6 +48,11 @@ def parse_run_args(parser, argv, algorithm):
         saved["aligned_start_probability"] = 0.0
     if "weight_drop" in vars(args) and "weight_drop" not in config:
         saved["weight_drop"] = None
+    # Keep historical replay rewards and the collection policy consistent on resume.
+    for name, old_value in (("weight_pick_collision", 0.0), ("aligned_hold_closed_probability", 0.0),
+                            ("protect_her_buffer", True), ("noise_theta", 0.15), ("episode_horizon", 100)):
+        if name in vars(args) and name not in config:
+            saved[name] = old_value
     args = parser.parse_args(argv, namespace=argparse.Namespace(**saved))
     for name in saved.keys() - {"steps", "render", "device", "checkpoint_every"}:
         if getattr(args, name) != saved[name]:

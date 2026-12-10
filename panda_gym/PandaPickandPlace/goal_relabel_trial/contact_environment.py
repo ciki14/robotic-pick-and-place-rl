@@ -5,11 +5,11 @@ import numpy as np
 from numbers import Integral
 
 if __package__:
-    from .episode_clock import EpisodeProgressObservation
+    from .episode_clock import EpisodeProgressObservation, episode_progress
     from .reward_rules import (DEFAULT_WEIGHTS, FINGERS, classify_contact, grasp_alignment,
                                inner_pad_links, reward_costs, reward_for_step)
 else:
-    from episode_clock import EpisodeProgressObservation
+    from episode_clock import EpisodeProgressObservation, episode_progress
     from reward_rules import (DEFAULT_WEIGHTS, FINGERS, classify_contact, grasp_alignment,
                               inner_pad_links, reward_costs, reward_for_step)
 
@@ -33,6 +33,7 @@ class ContactTask(gym.Wrapper):
         self.weights = weights
         self.dense = dense
         self.observe_only = observe_only
+        self.record_carry_substeps = False
         self.robot = self.unwrapped.robot
         self.sim = self.unwrapped.sim
         self.client = self.sim.physics_client
@@ -148,10 +149,12 @@ class ContactTask(gym.Wrapper):
         substeps = 0
         was_holding = self.holding
         closing = bool(command[-1] < 0)
+        continuous_hold = was_holding
+        record_carry = self.record_carry_substeps and was_holding
+        carry_substeps = []
 
         def advance():
-            nonlocal substeps, grasp, placed, collision, dropped
-            continuous_hold = was_holding
+            nonlocal substeps, grasp, placed, collision, dropped, continuous_hold
             for _ in range(self.sim.n_substeps):
                 self.client.stepSimulation()
                 substeps += 1
@@ -172,6 +175,12 @@ class ContactTask(gym.Wrapper):
                     grasp |= eligible
                 if self.weights.drop is not None:
                     dropped |= self._fell_after_release(was_holding and held_before_substep and not self.holding)
+                if record_carry:
+                    # The normal observation wrapper advances the action clock after sim.step returns.
+                    snapshot = self._with_holding(self._clock.observation(self.unwrapped._get_obs()))
+                    snapshot["episode_progress"] = episode_progress(self.episode_steps + 1, self.episode_horizon)
+                    carry_substeps.append((substeps * self.substep_dt, snapshot,
+                                           bool(continuous_hold and bilateral and not collision)))
                 if not collision and self.holding and bilateral:
                     task = self.unwrapped.task
                     if bool(task.is_success(task.get_achieved_goal(), task.get_goal())):
@@ -201,13 +210,17 @@ class ContactTask(gym.Wrapper):
         if self.dense:
             target = obs["desired_goal"] if was_holding else obs["observation"][:3]
             distance = np.linalg.norm(obs["achieved_goal"] - target)
-        reward = reward_for_step(command, duration, collision=collision, grasp=grasp, dropped=dropped, placed=placed,
+        pick_collision = collision and not was_holding
+        reward = reward_for_step(command, duration, collision=collision, pick_collision=pick_collision,
+                                 grasp=grasp, dropped=dropped, placed=placed,
                                  timeout=timeout, distance=distance, weights=self.weights)
         arm, gripper, time = reward_costs(command, duration, self.weights)
         return self._with_holding(obs), reward, terminated, truncated, {
             **info, "native_success": bool(info["is_success"]), "native_reward": float(native_reward),
             "is_success": placed, "collision": collision, "timeout": timeout, "grasp_event": grasp, "place_event": placed,
             "drop_event": dropped,
+            "pick_collision": pick_collision, "pick_collision_cost": self.weights.pick_collision * pick_collision,
+            "carry_continuous": bool(continuous_hold and not collision), "carry_substeps": carry_substeps,
             "holding": self.holding, "step_duration": duration, "arm_cost": arm, "gripper_cost": gripper,
             "time_cost": time, "distance_cost": 0.0 if distance is None else float(self.weights.distance * duration * distance),
         }

@@ -418,7 +418,7 @@ def generate(episode, rng, *, max_grasps=2, max_place_steps=8, max_approach_step
             continue
 
         path, goal = [], None
-        if close_step != episode_horizon:
+        if max_place_steps and close_step != episode_horizon:
             budget = max_place_steps if episode_horizon is None else min(max_place_steps, episode_horizon - close_step)
             path, goal = _carry_path(episode, i, hand, hand_rotation, cube, rotation,
                                      table_z, object_size, budget, rng, dt,

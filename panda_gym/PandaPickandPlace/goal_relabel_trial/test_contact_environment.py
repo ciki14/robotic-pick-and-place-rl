@@ -25,6 +25,37 @@ else:
 
 
 class ContactTaskTests(unittest.TestCase):
+    def test_recorded_carry_substeps_match_physical_transitions_and_action_clock(self):
+        with closing(make_env()) as base, closing(make_env()) as tracked:
+            obs, _ = base.reset(seed=42)
+            tracked.reset(seed=42)
+            tracked.record_carry_substeps = True
+            teacher = Teacher()
+            eligible_samples = 0
+            for _ in range(base.episode_horizon):
+                holding = bool(obs["holding"][0])
+                action = teacher.act(obs)
+                obs, *out, info = base.step(action)
+                actual, *tracked_out, trace = tracked.step(action)
+                self.assertEqual(out, tracked_out)
+                for key in obs:
+                    np.testing.assert_array_equal(actual[key], obs[key])
+                self.assertFalse(info["carry_substeps"])
+                samples = trace["carry_substeps"]
+                self.assertEqual(bool(samples), holding)
+                if samples:
+                    np.testing.assert_allclose([s[0] for s in samples],
+                                               tracked.substep_dt * np.arange(1, len(samples) + 1))
+                    self.assertEqual(samples[-1][0], info["step_duration"])
+                    for key in actual:
+                        np.testing.assert_array_equal(samples[-1][1][key], actual[key])
+                    self.assertTrue(all(s[1]["episode_progress"][0] == actual["episode_progress"][0] for s in samples))
+                    eligible_samples += sum(s[2] for s in samples)
+                if out[1] or out[2]:
+                    break
+            self.assertTrue(trace["place_event"])
+            self.assertGreater(eligible_samples, 0)
+
     def test_native_holding_observation_preserves_physics_reward_and_episode_end(self):
         for scenario in ("grasp_then_drop", "palm_contact", "native_goal"):
             with self.subTest(scenario=scenario), closing(make_env(native=True)) as native, \
@@ -121,7 +152,7 @@ class ContactTaskTests(unittest.TestCase):
                     self.assertEqual(terminated, step == 3 and not native)
                     self.assertEqual(truncated, step == 3 and native)
 
-    def test_palm_collision_adds_no_penalty_and_preserves_deadline(self):
+    def test_palm_collision_charges_pick_once_and_preserves_deadline(self):
         for horizon in (1, 7):
             with self.subTest(horizon=horizon), closing(ContactTask(make_env(native=True), episode_horizon=horizon)) as env:
                 env.reset(seed=42)
@@ -131,11 +162,13 @@ class ContactTaskTests(unittest.TestCase):
                 obs, reward, terminated, truncated, info = env.step(action)
                 self.assertAlmostEqual(obs["episode_progress"][0], 1 / horizon)
                 self.assertTrue(info["collision"])
+                self.assertTrue(info["pick_collision"])
+                self.assertEqual(info["pick_collision_cost"], 5.)
                 self.assertFalse(truncated or info["is_success"] or info["grasp_event"])
                 self.assertEqual(terminated, horizon == 1)
                 self.assertEqual(info["timeout"], horizon == 1)
                 self.assertEqual(info["step_duration"], env.sim.dt)
-                self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt, timeout=horizon == 1))
+                self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt, timeout=horizon == 1) - 5.)
                 if terminated:
                     with self.assertRaises(gym.error.ResetNeeded):
                         env.step(action)
@@ -158,12 +191,13 @@ class ContactTaskTests(unittest.TestCase):
                 with patch.object(env, "_inspect", side_effect=sense) as inspect_contact:
                     obs, reward, terminated, _, info = env.step(action)
                     self.assertTrue(info["collision"])
-                    self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt))
+                    self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt) - 5.)
                     self.assertFalse(terminated or info["grasp_event"] or info["place_event"] or obs["holding"][0])
                     self.assertEqual(inspect_contact.call_count, env.sim.n_substeps)
                     sequence = iter(("grasp",))
                     obs, reward, _, _, info = env.step(action)
                     self.assertFalse(info["collision"])
+                    self.assertEqual(info["pick_collision_cost"], 0.)
                     self.assertTrue(info["grasp_event"] and obs["holding"][0])
                     self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt, grasp=True))
 
@@ -174,8 +208,10 @@ class ContactTaskTests(unittest.TestCase):
             action = np.zeros(4, dtype=np.float32)
             contacts = [("collision", True)] + [("held", True)] * env.sim.n_substeps
             with patch.object(env, "_inspect", side_effect=contacts), patch.object(env.unwrapped.task, "is_success", return_value=True):
-                obs, _, terminated, _, info = env.step(action)
+                obs, reward, terminated, _, info = env.step(action)
                 self.assertTrue(info["collision"] and obs["holding"][0])
+                self.assertEqual(info["pick_collision_cost"], 0.)
+                self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt))
                 self.assertFalse(terminated or info["place_event"] or info["grasp_event"])
                 _, reward, terminated, _, info = env.step(action)
                 self.assertTrue(terminated and info["place_event"])
@@ -214,7 +250,8 @@ class ContactTaskTests(unittest.TestCase):
                     if info["drop_event"]:
                         drops.append(reward)
                     self.assertAlmostEqual(reward, reward_for_step(action, info["step_duration"],
-                                           collision=info["collision"], grasp=info["grasp_event"],
+                                           collision=info["collision"], pick_collision=info["pick_collision"],
+                                           grasp=info["grasp_event"],
                                            dropped=info["drop_event"], weights=weights))
 
                 def acquire():
