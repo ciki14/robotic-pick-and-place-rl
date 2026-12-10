@@ -9,11 +9,11 @@ from numbers import Integral
 if __package__:
     from .contact_environment import ContactTask
     from .episode_clock import DEFAULT_EPISODE_HORIZON, EpisodeProgressObservation
-    from .reward_rules import DEFAULT_WEIGHTS
+    from .reward_rules import DEFAULT_RELEASE_PENALTY_MODE, DEFAULT_WEIGHTS
 else:
     from contact_environment import ContactTask
     from episode_clock import DEFAULT_EPISODE_HORIZON, EpisodeProgressObservation
-    from reward_rules import DEFAULT_WEIGHTS
+    from reward_rules import DEFAULT_RELEASE_PENALTY_MODE, DEFAULT_WEIGHTS
 
 
 def full_box_size(sim):
@@ -44,7 +44,8 @@ class ObjectSizeObservation(EpisodeProgressObservation):
 
 
 def make_env(env_id="PandaPickAndPlace-v3", *, weights=DEFAULT_WEIGHTS, native=False, render_mode="rgb_array",
-             observe_holding=False, episode_horizon=DEFAULT_EPISODE_HORIZON):
+             observe_holding=False, episode_horizon=DEFAULT_EPISODE_HORIZON,
+             release_penalty_mode=DEFAULT_RELEASE_PENALTY_MODE):
     """Create the contact task or a native task with optional grasp sensing."""
     if isinstance(episode_horizon, bool) or not isinstance(episode_horizon, Integral) or episode_horizon < 1:
         raise ValueError("episode_horizon must be a positive number of actions.")
@@ -54,4 +55,5 @@ def make_env(env_id="PandaPickAndPlace-v3", *, weights=DEFAULT_WEIGHTS, native=F
     env = ObjectSizeObservation(base, episode_horizon)
     if native and not observe_holding:
         return env
-    return ContactTask(env, weights=weights, dense=env_id == "PandaPickAndPlaceDense-v3", observe_only=native)
+    return ContactTask(env, weights=weights, dense=env_id == "PandaPickAndPlaceDense-v3", observe_only=native,
+                       release_penalty_mode=release_penalty_mode)

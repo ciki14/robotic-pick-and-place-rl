@@ -29,6 +29,8 @@ class RewardWeights:
 
 
 DEFAULT_WEIGHTS = RewardWeights()
+DEFAULT_RELEASE_PENALTY_MODE = "off_target_release"
+LEGACY_RELEASE_PENALTY_MODE = "fall"
 FINGERS = frozenset((9, 10))
 _FACE_COS = math.cos(math.radians(15))
 _PAD_COS = math.cos(math.radians(35))
@@ -54,7 +56,7 @@ def reward_for_step(action, dt, *, collision=False, pick_collision=False, grasp=
     if distance is not None:
         reward -= weights.distance * dt * float(distance)
     if dropped and weights.drop is not None:
-        reward -= weights.drop
+        reward -= weights.drop * dropped
     if collision:
         # A prohibited contact invalidates successes on this action. The task
         # deadline still applies even when the last action also made contact.

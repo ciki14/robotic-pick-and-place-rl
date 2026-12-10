@@ -6,21 +6,22 @@ from numbers import Integral
 
 if __package__:
     from .episode_clock import EpisodeProgressObservation, episode_progress
-    from .reward_rules import (DEFAULT_WEIGHTS, FINGERS, classify_contact, grasp_alignment,
-                               inner_pad_links, reward_costs, reward_for_step)
+    from .reward_rules import (DEFAULT_RELEASE_PENALTY_MODE, DEFAULT_WEIGHTS, FINGERS, LEGACY_RELEASE_PENALTY_MODE,
+                               classify_contact, grasp_alignment, inner_pad_links, reward_costs, reward_for_step)
 else:
     from episode_clock import EpisodeProgressObservation, episode_progress
-    from reward_rules import (DEFAULT_WEIGHTS, FINGERS, classify_contact, grasp_alignment,
-                              inner_pad_links, reward_costs, reward_for_step)
+    from reward_rules import (DEFAULT_RELEASE_PENALTY_MODE, DEFAULT_WEIGHTS, FINGERS, LEGACY_RELEASE_PENALTY_MODE,
+                              classify_contact, grasp_alignment, inner_pad_links, reward_costs, reward_for_step)
 
 
-DROP_DISTANCE = 0.005  # Metres of unsupported descent after loss of a confirmed grasp.
+DROP_DISTANCE = 0.005  # Unsupported descent threshold in older training runs, in metres.
 
 
 class ContactTask(gym.Wrapper):
     """Track physical grasp state and rewards at each Panda simulation substep."""
 
-    def __init__(self, env, *, weights=DEFAULT_WEIGHTS, dense=False, episode_horizon=None, observe_only=False):
+    def __init__(self, env, *, weights=DEFAULT_WEIGHTS, dense=False, episode_horizon=None, observe_only=False,
+                 release_penalty_mode=DEFAULT_RELEASE_PENALTY_MODE):
         # Reuse the native observation clock even through an external TimeLimit.
         clock = env
         while isinstance(clock, gym.Wrapper) and not isinstance(clock, EpisodeProgressObservation):
@@ -31,6 +32,9 @@ class ContactTask(gym.Wrapper):
         super().__init__(env)
         self.observation_space = gym.spaces.Dict({**env.observation_space.spaces, "holding": gym.spaces.MultiBinary(1)})
         self.weights = weights
+        if release_penalty_mode not in (DEFAULT_RELEASE_PENALTY_MODE, LEGACY_RELEASE_PENALTY_MODE):
+            raise ValueError(f"Unknown release penalty mode: {release_penalty_mode!r}.")
+        self.release_penalty_mode = release_penalty_mode
         self.dense = dense
         self.observe_only = observe_only
         self.record_carry_substeps = False
@@ -141,11 +145,16 @@ class ContactTask(gym.Wrapper):
             self.release_peak_z = None
         return False
 
+    def _object_at_goal(self):
+        task = self.unwrapped.task
+        return bool(task.is_success(task.get_achieved_goal(), task.get_goal()))
+
     def step(self, action):
         if self.finished:
             raise gym.error.ResetNeeded("Reset the contact task before another action.")
         command = np.clip(np.asarray(action, dtype=np.float32), self.action_space.low, self.action_space.high)
-        grasp = placed = collision = dropped = False
+        grasp = placed = collision = False
+        drop_count = 0
         substeps = 0
         was_holding = self.holding
         closing = bool(command[-1] < 0)
@@ -154,7 +163,7 @@ class ContactTask(gym.Wrapper):
         carry_substeps = []
 
         def advance():
-            nonlocal substeps, grasp, placed, collision, dropped, continuous_hold
+            nonlocal substeps, grasp, placed, collision, drop_count, continuous_hold
             for _ in range(self.sim.n_substeps):
                 self.client.stepSimulation()
                 substeps += 1
@@ -162,6 +171,7 @@ class ContactTask(gym.Wrapper):
                 event, bilateral = self._inspect(closing)
                 if self.observe_only:
                     continue
+                physically_released = held_before_substep and not self.holding
                 continuous_hold = continuous_hold and self.holding
                 if event == "collision":
                     collision = True
@@ -174,18 +184,20 @@ class ContactTask(gym.Wrapper):
                     eligible = not was_holding if self.weights.drop is not None else not self.grasp_awarded
                     grasp |= eligible
                 if self.weights.drop is not None:
-                    dropped |= self._fell_after_release(was_holding and held_before_substep and not self.holding)
+                    if self.release_penalty_mode == LEGACY_RELEASE_PENALTY_MODE:
+                        if self._fell_after_release(was_holding and held_before_substep and not self.holding):
+                            drop_count = 1
+                    elif physically_released and not self._object_at_goal():
+                        drop_count += 1
                 if record_carry:
                     # The normal observation wrapper advances the action clock after sim.step returns.
                     snapshot = self._with_holding(self._clock.observation(self.unwrapped._get_obs()))
                     snapshot["episode_progress"] = episode_progress(self.episode_steps + 1, self.episode_horizon)
                     carry_substeps.append((substeps * self.substep_dt, snapshot,
                                            bool(continuous_hold and bilateral and not collision)))
-                if not collision and self.holding and bilateral:
-                    task = self.unwrapped.task
-                    if bool(task.is_success(task.get_achieved_goal(), task.get_goal())):
-                        placed = True
-                        break
+                if not collision and self.holding and bilateral and self._object_at_goal():
+                    placed = True
+                    break
 
         # RobotTaskEnv.step calls sim.step exactly once after setting the joint
         # targets. Only this simulator instance is intercepted for that call.
@@ -212,13 +224,13 @@ class ContactTask(gym.Wrapper):
             distance = np.linalg.norm(obs["achieved_goal"] - target)
         pick_collision = collision and not was_holding
         reward = reward_for_step(command, duration, collision=collision, pick_collision=pick_collision,
-                                 grasp=grasp, dropped=dropped, placed=placed,
+                                 grasp=grasp, dropped=drop_count, placed=placed,
                                  timeout=timeout, distance=distance, weights=self.weights)
         arm, gripper, time = reward_costs(command, duration, self.weights)
         return self._with_holding(obs), reward, terminated, truncated, {
             **info, "native_success": bool(info["is_success"]), "native_reward": float(native_reward),
             "is_success": placed, "collision": collision, "timeout": timeout, "grasp_event": grasp, "place_event": placed,
-            "drop_event": dropped,
+            "drop_event": bool(drop_count), "drop_event_count": drop_count,
             "pick_collision": pick_collision, "pick_collision_cost": self.weights.pick_collision * pick_collision,
             "carry_continuous": bool(continuous_hold and not collision), "carry_substeps": carry_substeps,
             "holding": self.holding, "step_duration": duration, "arm_cost": arm, "gripper_cost": gripper,

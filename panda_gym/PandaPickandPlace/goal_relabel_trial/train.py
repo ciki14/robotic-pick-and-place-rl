@@ -34,7 +34,7 @@ if __package__:
                                 WORKSPACE_LOW, action_bounds, bounds_numpy)
     from .episode_clock import DEFAULT_EPISODE_HORIZON, episode_progress
     from .relative_geometry import HEAD_GEOMETRY_DIMS, relative_head_features
-    from .reward_rules import DEFAULT_WEIGHTS, RewardWeights
+    from .reward_rules import DEFAULT_RELEASE_PENALTY_MODE, DEFAULT_WEIGHTS, LEGACY_RELEASE_PENALTY_MODE, RewardWeights
     from .synthetic import GOAL_RADIUS, HER_OBJECT_START, generate
     from . import training_resume as resume_io
 else:
@@ -43,7 +43,7 @@ else:
                                WORKSPACE_LOW, action_bounds, bounds_numpy)
     from episode_clock import DEFAULT_EPISODE_HORIZON, episode_progress
     from relative_geometry import HEAD_GEOMETRY_DIMS, relative_head_features
-    from reward_rules import DEFAULT_WEIGHTS, RewardWeights
+    from reward_rules import DEFAULT_RELEASE_PENALTY_MODE, DEFAULT_WEIGHTS, LEGACY_RELEASE_PENALTY_MODE, RewardWeights
     from synthetic import GOAL_RADIUS, HER_OBJECT_START, generate
     import training_resume as resume_io
 
@@ -253,7 +253,7 @@ class Scene:
         grasp = bool(info["grasp_event"] or (not self.obs["holding"][0] and obs["holding"][0]))
         self.legal_grasp |= grasp
         self.grasp_events += int(info["grasp_event"])
-        self.drop_events += int(info["drop_event"])
+        self.drop_events += int(info.get("drop_event_count", info["drop_event"]))
         return grasp
 
     def start_log(self):
@@ -422,6 +422,21 @@ def hindsight_episode_report(scene, items, diagnostics=None, *, skipped_paths=()
             "replay_quota_skipped": len(quota_skipped_paths),
             "trajectories": trajectories, "rejected_candidates": rejected}
 
+def record_skipped_hindsight(scene, completed, episode_number, counts, log, **stage_probabilities):
+    counts["her_anneal_skipped_episodes"] += 1
+    if log is None:
+        return
+    report = {"seed": scene.seed, "episode_number": episode_number, "completed_at_policy_step": completed,
+              "keep_probability": 0.0, **stage_probabilities, "source_steps": scene.env.episode_steps,
+              "generation_attempted": False, "start_step": scene.episode_start_step,
+              "source_initial_hand_xyz": scene.initial_hand.tolist(), "source_initial_box_xyz": scene.initial_cube.tolist(),
+              "source_goal_xyz": scene.initial_goal.tolist(), "generated": False, "training_trajectories": 0,
+              "schedule_skipped": 0, "replay_quota_skipped": 0, "trajectories": [],
+              "rejected_candidates": dict.fromkeys(HER_REJECTION_REASONS, 0),
+              "source_start_kind": getattr(scene, "start_kind", "natural"),
+              "source_aligned_start_probability": getattr(scene, "start_probability", 0.0)}
+    log.write(json.dumps(report, allow_nan=False) + "\n")
+
 def finish_hindsight(scene, completed, args, hindsight, counts, log, *, episode_number,
                      keep_probability=None, admit_path=None):
     keep = keep_probability
@@ -429,17 +444,7 @@ def finish_hindsight(scene, completed, args, hindsight, counts, log, *, episode_
         keep = her_keep_probability(episode_number, args.her_anneal_episodes,
                                     getattr(args, "her_max_probability", HER_MAX_PROBABILITY))
     if keep == 0:
-        counts["her_anneal_skipped_episodes"] += 1
-        if log is not None:
-            report = {"seed": scene.seed, "episode_number": episode_number, "completed_at_policy_step": completed,
-                      "keep_probability": keep, "source_steps": scene.env.episode_steps, "generation_attempted": False,
-                      "start_step": scene.episode_start_step, "source_initial_hand_xyz": scene.initial_hand.tolist(),
-                      "source_initial_box_xyz": scene.initial_cube.tolist(), "source_goal_xyz": scene.initial_goal.tolist(),
-                      "generated": False, "training_trajectories": 0, "schedule_skipped": 0, "replay_quota_skipped": 0,
-                      "trajectories": [], "rejected_candidates": dict.fromkeys(HER_REJECTION_REASONS, 0)}
-            report["source_start_kind"] = getattr(scene, "start_kind", "natural")
-            report["source_aligned_start_probability"] = getattr(scene, "start_probability", 0.0)
-            log.write(json.dumps(report, allow_nan=False) + "\n")
+        record_skipped_hindsight(scene, completed, episode_number, counts, log)
         return
     diagnostics = {}
     geometry_seed, selection_seed = np.random.SeedSequence(scene.seed).spawn(2)

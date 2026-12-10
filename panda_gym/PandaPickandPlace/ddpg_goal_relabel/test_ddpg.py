@@ -192,6 +192,8 @@ class ReplayTests(unittest.TestCase):
                 for row in reports:
                     self.assertEqual(row["generation_attempted"], row["episode_number"] <= limit)
                     self.assertEqual(row["keep_probability"], float(row["episode_number"] <= limit))
+                    self.assertEqual(row["pick_keep_probability"], row["keep_probability"])
+                    self.assertEqual(row["place_keep_probability"], row["keep_probability"])
                     self.assertEqual(row["generated"], row["episode_number"] <= limit)
                     used = sum(path["used_for_training"] for path in row["trajectories"])
                     self.assertEqual(row["training_trajectories"], used)

@@ -6,7 +6,7 @@ import numpy as np
 
 from goal_relabel_trial.reward_rules import DEFAULT_WEIGHTS, reward_for_step
 from goal_relabel_trial.synthetic import GOAL_HEIGHT_RANGE, GOAL_RADIUS, SPAWN_HALF_SIDE, SyntheticTransition, generate
-from goal_relabel_trial.train import finish_hindsight, hindsight_episode_report, record_hindsight
+from goal_relabel_trial.train import hindsight_episode_report, record_hindsight, record_skipped_hindsight
 
 
 def _real_carries(episode, start_step):
@@ -95,23 +95,40 @@ def _future_stage_steps(path):
     return stages
 
 
-def finish_ddpg_hindsight(scene, completed, args, counts, log, *, episode_number, keep_probability, replay):
+def stage_keep_probabilities(args, episode_number):
+    """Effective probabilities for this one-based real episode, including stage budgets."""
+    def effective(probability, cutoff, budget):
+        limit = args.her_generation_episodes if cutoff is None else cutoff
+        if not args.synthetic or not budget or episode_number > limit:
+            return 0.0
+        return args.her_keep_probability * probability
+
+    return (effective(args.her_pick_keep_probability, args.her_pick_generation_episodes,
+                      args.her_pick_prefixes_per_episode),
+            effective(args.her_place_keep_probability, args.her_place_generation_episodes,
+                      args.her_future_goals_per_carry))
+
+
+def finish_ddpg_hindsight(scene, completed, args, counts, log, *, episode_number, pick_keep, place_keep, replay):
     """Apply the DDPG generation cutoff and quota to each complete pick or real-carry path."""
-    if keep_probability == 0:
-        finish_hindsight(scene, completed, args, [], counts, log, episode_number=episode_number, keep_probability=0)
+    if not (pick_keep or place_keep):
+        record_skipped_hindsight(scene, completed, episode_number, counts, log,
+                                 pick_keep_probability=pick_keep, place_keep_probability=place_keep)
         return 0
     pick_seed, select_seed, future_seed = np.random.SeedSequence(scene.seed).spawn(3)
     selector = np.random.default_rng(select_seed)
     diagnostics = {}
-    items = generate(scene.episode, np.random.default_rng(pick_seed),
-                     max_grasps=args.her_pick_prefixes_per_episode, max_place_steps=0,
-                     reward_type=args.reward, weights=args.weights, bounded_actions=True, diagnostics=diagnostics,
-                     episode_start_step=scene.episode_start_step,
-                     episode_horizon=scene.env.episode_horizon - scene.episode_start_step)
-    if args.her_pick_prefixes_per_episode and not items and not diagnostics:
-        diagnostics["no_candidate"] = 1
+    items = []
+    if pick_keep:
+        items = generate(scene.episode, np.random.default_rng(pick_seed),
+                         max_grasps=args.her_pick_prefixes_per_episode, max_place_steps=0,
+                         reward_type=args.reward, weights=args.weights, bounded_actions=True, diagnostics=diagnostics,
+                         episode_start_step=scene.episode_start_step,
+                         episode_horizon=scene.env.episode_horizon - scene.episode_start_step)
+        if not items and not diagnostics:
+            diagnostics["no_candidate"] = 1
     selected, skipped, over_quota = [], [], []
-    admitted = record_hindsight(selected, items, counts, diagnostics, keep_probability=keep_probability,
+    admitted = record_hindsight(selected, items, counts, diagnostics, keep_probability=pick_keep,
                                 selection_rng=selector, skipped_paths=skipped, bounded_actions=True,
                                 admit_path=replay.add_hindsight_path, quota_skipped_paths=over_quota)
     written = len(admitted)
@@ -124,18 +141,20 @@ def finish_ddpg_hindsight(scene, completed, args, counts, log, *, episode_number
         for trajectory in report["trajectories"]:
             trajectory["kind"] = "pick_prefix"
         report.update(completed_at_policy_step=completed, episode_number=episode_number,
-                      keep_probability=keep_probability, generation_attempted=True,
+                      keep_probability=args.her_keep_probability, pick_keep_probability=pick_keep,
+                      place_keep_probability=place_keep, generation_attempted=True,
                       source_start_kind=getattr(scene, "start_kind", "natural"),
                       source_aligned_start_probability=getattr(scene, "start_probability", 0.0),
                       source_hold_closed_selected=getattr(scene, "hold_closed_selected", False))
 
     has_output = bool(selected or skipped or over_quota)
-    for path, grasp_step, goal_step, goal_time in future_place_paths(
-            scene.episode, np.random.default_rng(future_seed), reward_type=args.reward,
-            weights=args.weights, start_step=scene.episode_start_step, max_goals=args.her_future_goals_per_carry):
+    future_paths = (future_place_paths(scene.episode, np.random.default_rng(future_seed), reward_type=args.reward,
+                                      weights=args.weights, start_step=scene.episode_start_step,
+                                      max_goals=args.her_future_goals_per_carry) if place_keep else ())
+    for path, grasp_step, goal_step, goal_time in future_paths:
         stages = _future_stage_steps(path)
         cap_rejections = replay.her_paths_rejected_by_cap
-        if keep_probability < 1 and selector.random() >= keep_probability:
+        if place_keep < 1 and selector.random() >= place_keep:
             admission = "schedule"
             counts["her_schedule_skipped"] += 1
         elif not replay.add_future_place_path(path):
