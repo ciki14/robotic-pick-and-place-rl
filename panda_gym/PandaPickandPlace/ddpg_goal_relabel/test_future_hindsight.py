@@ -12,7 +12,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ddpg_goal_relabel.hindsight import finish_ddpg_hindsight, future_place_paths, stage_keep_probabilities
 from ddpg_goal_relabel.replay import ReplayBuffer
-from ddpg_goal_relabel.train import record_donor_step
+from ddpg_goal_relabel.train import DEFAULTS, hindsight_totals, record_donor_step
 from goal_relabel_trial.action_bounds import bounds_numpy
 from goal_relabel_trial.aligned_reset import try_aligned_start
 from goal_relabel_trial.object_observation import make_env
@@ -48,6 +48,45 @@ def donor():
 
 
 class FutureHindsightTests(unittest.TestCase):
+    def test_jittered_pick_does_not_spend_grasp_budget_and_reports_checked_prefixes(self):
+        # Two verified closing poses. The long prefix repeatedly reverses before a second approach.
+        xyz = [(0, 0, z) for z in (.13, .09, .05, .02, .065, .105)]
+        xyz += [(x, 0, .105) for x in (.032, .018, .032, .018, .032, .064, .096)]
+        xyz += [(.096, 0, .065), (.096, 0, .02)]
+        frames = []
+        for i, pos in enumerate(xyz):
+            obs = frame(0, i, False)
+            obs["observation"][:3] = pos
+            obs["observation"][6] = .025 if i in (3, len(xyz) - 1) else .08
+            obs["observation"][7:10] = obs["achieved_goal"] = np.array([.14, .12, .02], dtype=np.float32)
+            obs["gripper_quat"] = np.array([1., 0., 0., 0.])
+            frames.append(obs)
+        episode = []
+        for before, after in zip(frames, frames[1:]):
+            arm = (after["observation"][:3] - before["observation"][:3]) / .05
+            fingers = -1. if after["observation"][6] < .04 else .4
+            episode.append((before, np.append(arm, fingers).astype(np.float32), after))
+        # With seed 0 the longer of the two measured approaches is considered first.
+        scene = SimpleNamespace(episode=episode, episode_start_step=0, seed=0,
+                                env=SimpleNamespace(episode_horizon=100))
+        args = SimpleNamespace(**(DEFAULTS | {"weights": DEFAULT_WEIGHTS, "her_pick_prefixes_per_episode": 1}))
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                args.her_pick_filter_jitter = enabled
+                counts, log = dict.fromkeys(HER_METRICS, 0), io.StringIO()
+                replay = ReplayBuffer(64, np.random.default_rng(42), max_her_fraction=1.)
+                written = finish_ddpg_hindsight(scene, len(episode), args, counts, log, episode_number=1,
+                                                pick_keep=1., place_keep=0., replay=replay)
+                self.assertEqual(written, 4 if enabled else len(episode) + 1)
+                self.assertEqual(written, replay.her_size)
+                report = json.loads(log.getvalue())
+                for stats in (report, hindsight_totals(counts)):
+                    self.assertEqual(stats["her_pick_jitter_checked"], 2 if enabled else 0)
+                    self.assertEqual(stats["her_pick_jitter_rejected"], int(enabled))
+                    self.assertEqual(stats["her_pick_jitter_rejection_rate"], .5 if enabled else None)
+                    self.assertEqual(stats["her_pick_prefix_trajectories"], 1)
+                self.assertEqual(report["rejected_candidates"]["pick_jitter"], int(enabled))
+
     def test_stage_probabilities_use_independent_inclusive_cutoffs_and_caps(self):
         args = SimpleNamespace(synthetic=True, her_keep_probability=.5, her_generation_episodes=4,
                                her_pick_keep_probability=.25, her_pick_generation_episodes=None,
@@ -71,8 +110,7 @@ class FutureHindsightTests(unittest.TestCase):
         close = SyntheticTransition("grasp", start, action, held, 10., True, "grasp", .04, 1, False, True)
         scene = SimpleNamespace(episode=source, episode_start_step=0, seed=18,
                                 env=SimpleNamespace(episode_horizon=100))
-        args = SimpleNamespace(reward="sparse", weights=DEFAULT_WEIGHTS, her_keep_probability=1.,
-                               her_pick_prefixes_per_episode=1, her_future_goals_per_carry=1)
+        args = SimpleNamespace(**(DEFAULTS | {"weights": DEFAULT_WEIGHTS, "her_pick_prefixes_per_episode": 1}))
         # With this donor seed the first two schedule draws are 0.277 and 0.296.
         cases = ((0., 0., 0, 0), (0., 1., 0, 1), (1., 0., 1, 0), (1., 1., 1, 1),
                  (.1, .9, 0, 1), (.9, .1, 1, 0))
@@ -186,8 +224,7 @@ class FutureHindsightTests(unittest.TestCase):
         scene = SimpleNamespace(episode=source, episode_start_step=0, seed=18,
                                 start_kind="aligned", hold_closed_selected=True,
                                 env=SimpleNamespace(episode_horizon=100))
-        args = SimpleNamespace(reward="sparse", weights=DEFAULT_WEIGHTS, her_keep_probability=1.,
-                               her_pick_prefixes_per_episode=2, her_future_goals_per_carry=1)
+        args = SimpleNamespace(**DEFAULTS, weights=DEFAULT_WEIGHTS)
         for admit in (False, True):
             replay = ReplayBuffer(64, np.random.default_rng(42), max_her_fraction=float(admit))
             counts, log = dict.fromkeys(HER_METRICS, 0), io.StringIO()

@@ -18,7 +18,9 @@ if str(HERE.parent) not in sys.path:
     sys.path.insert(0, str(HERE.parent))
 
 from ddpg_goal_relabel.agent import DDPG, OUNoise
-from ddpg_goal_relabel.hindsight import finish_ddpg_hindsight, stage_keep_probabilities
+from ddpg_goal_relabel.hindsight import finish_ddpg_hindsight, pick_jitter_stats, stage_keep_probabilities
+from ddpg_goal_relabel.pick_motion import (DEFAULT_JITTER_MAX_NET_RATIO, DEFAULT_JITTER_MIN_EXCURSION,
+                                           DEFAULT_JITTER_WINDOW_STEPS)
 from ddpg_goal_relabel.replay import DEFAULT_MAX_HER_FRACTION, ReplayBuffer
 from goal_relabel_trial.action_bounds import bounds_numpy
 from goal_relabel_trial.object_observation import make_env
@@ -46,6 +48,9 @@ DEFAULTS = {
     "her_pick_keep_probability": 1.0, "her_place_keep_probability": 1.0,
     "her_pick_generation_episodes": None, "her_place_generation_episodes": None,
     "her_pick_prefixes_per_episode": 2, "her_future_goals_per_carry": 1,
+    "her_pick_filter_jitter": True, "her_pick_jitter_window_steps": DEFAULT_JITTER_WINDOW_STEPS,
+    "her_pick_jitter_min_excursion": DEFAULT_JITTER_MIN_EXCURSION,
+    "her_pick_jitter_max_net_ratio": DEFAULT_JITTER_MAX_NET_RATIO,
     "max_her_fraction": DEFAULT_MAX_HER_FRACTION, "protect_her_buffer": True,
     "steps": MAX_TRAINING_STEPS, "episode_horizon": DEFAULT_EPISODE_HORIZON,
     "seed": 42, "batch_size": 128, "buffer_size": 100000,
@@ -106,8 +111,10 @@ def replay_composition(replay):
 
 
 def hindsight_totals(counts):
-    return {f"her_{kind}_{measure}": counts.get(f"her_{kind}_{measure}", 0)
-            for kind in ("pick_prefix", "future_place") for measure in ("trajectories", "transitions")}
+    totals = {f"her_{kind}_{measure}": counts.get(f"her_{kind}_{measure}", 0)
+              for kind in ("pick_prefix", "future_place") for measure in ("trajectories", "transitions")}
+    totals.update(pick_jitter_stats(counts.get("her_pick_jitter_checked", 0), counts.get("her_pick_jitter_rejected", 0)))
+    return totals
 
 
 def episode_totals():
@@ -175,6 +182,8 @@ def train(args):
                          "probability by her_keep_probability." if her_strategy == "pick_prefix_future_place" else
                          "Generate through the configured real episode, inclusive, with one retention probability."),
         "her_strategy": her_strategy,
+        "her_pick_jitter_rejection_rate_definition": "Jitter rejections divided by physically verified pick "
+                                                    "candidates actually screened, before scheduling and replay quota.",
         "replay_mode": "per",
         "her_retention": ("Whole paths, capped by fraction of occupied slots. Only verified HER or a real grasp "
                           "can evict the oldest HER path." if args.protect_her_buffer else
@@ -324,12 +333,18 @@ def train(args):
                     if real_future:
                         row.update(her_pick_keep_probability=pick_keep, her_place_keep_probability=place_keep)
                     progress.write(json.dumps(row, allow_nan=False) + "\n")
+                    jitter_summary = ""
+                    if real_future and args.synthetic and args.her_pick_filter_jitter:
+                        jitter_summary = (f"pick jitter rejected/checked {row['her_pick_jitter_rejected']}/"
+                                          f"{row['her_pick_jitter_checked']}, "
+                                          f"pick prefixes admitted {row['her_pick_prefix_trajectories']}, ")
                     print(f"{run.steps}/{args.steps} steps, natural grasps/places/episodes "
                           f"{run.natural['grasped']}/{run.natural['placed']}/{run.natural['episodes']}, "
                           f"aligned {run.aligned['grasped']}/{run.aligned['placed']}/{run.aligned['episodes']}, "
                           f"HER replay {'/'.join(stages)} {'/'.join(str(milestones[s]) for s in stages)}, "
                           f"pick-prefix/future-place transitions "
                           f"{row['her_pick_prefix_transitions']}/{row['her_future_place_transitions']}, "
+                          f"{jitter_summary}"
                           f"HER draws this episode {run.her_draws}, replay {row['replay_mode']}, "
                           f"HER in buffer {replay.her_size}/{len(replay)} ({row['replay']['her_fraction']:.1%})", flush=True)
                     run.episode_return, run.her_draws = 0.0, 0
@@ -386,6 +401,14 @@ def main(argv=None):
                             help=f"Override the inclusive cutoff for {stage} HER. 0 disables this source.")
     parser.add_argument("--her-pick-prefixes-per-episode", type=int,
                         help="Maximum number of verified pick prefixes generated from a real episode.")
+    parser.add_argument("--her-pick-filter-jitter", action=argparse.BooleanOptionalAction,
+                        help="Reject physically verified pick HER prefixes with repeated wrist reversals.")
+    parser.add_argument("--her-pick-jitter-window-steps", type=int,
+                        help="Maximum number of control actions in a local reversal window.")
+    parser.add_argument("--her-pick-jitter-min-excursion", type=float,
+                        help="Minimum displacement in metres for a significant wrist motion.")
+    parser.add_argument("--her-pick-jitter-max-net-ratio", type=float,
+                        help="Maximum ratio of net displacement to path length for jitter.")
     parser.add_argument("--her-future-goals-per-carry", type=int,
                         help="Maximum number of distinct achieved goals sampled from a real carry segment.")
     parser.add_argument("--steps", "--max-steps", type=int,
@@ -429,6 +452,10 @@ def main(argv=None):
         parser.error("--batch-size exceeds --buffer-size.")
     if any(n is not None and n < 0 for n in (args.her_pick_generation_episodes, args.her_place_generation_episodes)):
         parser.error("Use nonnegative pick and place HER generation cutoffs.")
+    if (args.her_pick_jitter_window_steps < 3 or not 0 < args.her_pick_jitter_min_excursion < math.inf
+            or not 0 <= args.her_pick_jitter_max_net_ratio <= 1):
+        parser.error("Pick jitter requires a window of at least 3 actions, a finite positive excursion in metres, "
+                     "and a net displacement ratio in [0, 1].")
     if not 0 <= args.max_her_fraction <= 1:
         parser.error("--max-her-fraction must be in [0, 1].")
     if not 0 <= args.per_alpha <= 1 or not 0 <= args.per_beta <= 1 or not 0 < args.per_epsilon < math.inf:

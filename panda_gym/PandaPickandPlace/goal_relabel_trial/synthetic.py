@@ -273,7 +273,8 @@ def _open_prefix(episode, positions, durations, first, stop, cube, goal, rotatio
 
 def generate(episode, rng, *, max_grasps=2, max_place_steps=8, max_approach_steps=None,
              max_collisions=1, dt=0.04, reward_type="sparse", weights=DEFAULT_WEIGHTS,
-             episode_horizon=None, episode_start_step=0, diagnostics=None, bounded_actions=False):
+             episode_horizon=None, episode_start_step=0, diagnostics=None, bounded_actions=False,
+             reject_pick_prefix=None):
     """Generate whole, collision-free trajectories that reach a verified grasp.
 
     Only a recorded close that actually narrows the jaws below the original
@@ -297,6 +298,8 @@ def generate(episode, rng, *, max_grasps=2, max_place_steps=8, max_approach_step
     With bounded_actions, each closing command targets zero opening from the
     observed aperture. Relocated arm commands must remain executable.
     diagnostics optionally accumulates rejected candidate counts by reason.
+    If supplied, reject_pick_prefix checks the measured XYZ positions from
+    reset through the pre-close pose of each physically verified candidate.
     max_collisions is accepted for backward compatibility.
     episode_start_step counts actions already used at handoff. A finite
     episode_horizon is the remaining action budget. Without a deadline,
@@ -459,6 +462,13 @@ def generate(episode, rng, *, max_grasps=2, max_place_steps=8, max_approach_step
             goal = _sample_unreached_goal(rng, table_z, landed["desired_goal"], cube, path)
             if goal is None:
                 discard("unverified")
+                continue
+
+        if reject_pick_prefix is not None:
+            if diagnostics is not None:
+                diagnostics["pick_jitter_checked"] = diagnostics.get("pick_jitter_checked", 0) + 1
+            if reject_pick_prefix(source_hand[:i + 2]):
+                discard("pick_jitter")
                 continue
 
         candidate_start = len(result)

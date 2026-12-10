@@ -55,7 +55,8 @@ def parse_run_args(parser, argv, algorithm):
                             ("protect_her_buffer", True), ("noise_theta", 0.15), ("episode_horizon", 100),
                             ("release_penalty_mode", LEGACY_RELEASE_PENALTY_MODE),
                             ("her_pick_keep_probability", 1.0), ("her_place_keep_probability", 1.0),
-                            ("her_pick_generation_episodes", None), ("her_place_generation_episodes", None)):
+                            ("her_pick_generation_episodes", None), ("her_place_generation_episodes", None),
+                            ("her_pick_filter_jitter", False)):
         if name in vars(args) and name not in config:
             saved[name] = old_value
     args = parser.parse_args(argv, namespace=argparse.Namespace(**saved))
