@@ -198,14 +198,50 @@ class FutureHindsightTests(unittest.TestCase):
             after["_carry_substeps"] = [(.04, candidate, True)]
             self.assertEqual(list(future_place_paths(source, np.random.default_rng(42))), [])
 
-    def test_gap_collision_drop_or_uncertified_source_is_not_relabelled(self):
-        for index, key, value in ((0, "_grasp_event", False), (1, "_carry_continuous", False),
-                                  (1, "_carry_substeps", []), (1, "_terminated", True),
-                                  (2, "_collision", True), (2, "_drop_event", True)):
+    def test_holding_segment_without_grasp_frame_reaches_replay_from_any_start(self):
+        source = donor()[1:]
+        args = SimpleNamespace(**DEFAULTS, weights=DEFAULT_WEIGHTS)
+        for start_kind in ("natural", "aligned", "demo"):
+            with self.subTest(start_kind=start_kind):
+                scene = SimpleNamespace(episode=source, episode_start_step=8, seed=18, start_kind=start_kind,
+                                        env=SimpleNamespace(episode_horizon=100))
+                counts, log = dict.fromkeys(HER_METRICS, 0), io.StringIO()
+                replay = ReplayBuffer(64, np.random.default_rng(42), max_her_fraction=1.)
+                written = finish_ddpg_hindsight(scene, 10, args, counts, log, episode_number=1,
+                                                pick_keep=0., place_keep=1., replay=replay)
+                self.assertGreater(written, 0)
+                self.assertEqual(written, replay.her_size)
+                report = json.loads(log.getvalue())
+                item, = report["trajectories"]
+                self.assertEqual(report["source_start_kind"], start_kind)
+                self.assertIsNone(item["source_grasp_step"])
+                self.assertEqual(item["source_carry_start_step"], 9)
+
+    def test_recovered_carry_starts_after_interruption_with_its_own_goal_radius(self):
+        for key, value in (("_carry_continuous", False), ("_carry_substeps", []), ("_collision", True),
+                           ("_drop_event", True), ("_terminated", True), ("_truncated", True)):
             with self.subTest(key=key):
                 source = donor()
-                source[index][2][key] = value
+                source[1][2][key] = value
+                (path, grasp_step, goal_step, _), = future_place_paths(source, np.random.default_rng(0))
+                self.assertIsNone(grasp_step)
+                self.assertEqual(([t.episode_step for t in path], goal_step), ([3], 3))
+                np.testing.assert_array_equal(path[0].obs["achieved_goal"], source[2][0]["achieved_goal"])
+                # The remaining .068 m goal is far from the original grasp at 0, but only
+                # .040 m from the recovered segment's start at .028 m.
+                source[2][2]["_carry_substeps"] = source[2][2]["_carry_substeps"][:-1]
                 self.assertEqual(list(future_place_paths(source, np.random.default_rng(0))), [])
+
+    def test_uncertified_steps_cannot_provide_future_goals(self):
+        for key, value in (("_carry_continuous", False), ("_carry_substeps", []), ("_collision", True),
+                           ("_drop_event", True), ("holding", np.array([False]))):
+            with self.subTest(key=key):
+                source = donor()
+                source[-1][2][key] = value
+                self.assertEqual(list(future_place_paths(source, np.random.default_rng(0))), [])
+        source = donor()
+        source[-1][0]["holding"] = np.array([False])
+        self.assertEqual(list(future_place_paths(source, np.random.default_rng(0))), [])
 
     def test_goal_count_and_duplicate_positions(self):
         source = donor()
@@ -238,6 +274,7 @@ class FutureHindsightTests(unittest.TestCase):
             self.assertEqual(item["kind"], "real_carry_future_goal")
             self.assertTrue(report["source_hold_closed_selected"])
             self.assertEqual(item["source_grasp_step"], 1)
+            self.assertEqual(item["source_carry_start_step"], 2)
             self.assertEqual(counts["her_sources_with_output"], 1)
             self.assertEqual(counts["her_sources_without_output"], 0)
             self.assertEqual(counts["her_ppo_grasped_trajectories"], 0)
