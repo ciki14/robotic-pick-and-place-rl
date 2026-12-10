@@ -1,0 +1,138 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from ddpg_goal_relabel.agent import DDPG
+from ddpg_goal_relabel.train import collection_action, main, select_hold_closed
+from goal_relabel_trial.action_bounds import action_bounds
+from goal_relabel_trial.training_resume import load_resume, save_resume
+
+
+class CollectionTests(unittest.TestCase):
+    def test_hold_selection_is_per_aligned_episode_and_separate_from_real_grasp(self):
+        scene = SimpleNamespace(seed=42, start_kind="aligned")
+        for seed in range(50):
+            scene.seed = seed
+            self.assertFalse(select_hold_closed(scene, 0.))
+            self.assertTrue(select_hold_closed(scene, 1.))
+        decisions = []
+        for seed in range(50):
+            scene.seed = seed
+            decisions.append(select_hold_closed(scene, .5))
+            self.assertEqual(select_hold_closed(scene, .5), decisions[-1])
+        self.assertIn(True, decisions)
+        self.assertIn(False, decisions)
+        scene.start_kind = "natural"
+        self.assertFalse(select_hold_closed(scene, 1.))
+        scene.obs = {"observation": np.array([0., 0., .1, 0., 0., 0., .04]), "holding": [1]}
+        policy = np.array([.1, -.2, .3, .15], dtype=np.float32)
+        for selected, grasped, holding in ((False, True, 1), (True, False, 1), (True, True, 0), (True, True, 1)):
+            scene.hold_closed_selected, scene.legal_grasp = selected, grasped
+            scene.obs["holding"][0] = holding
+            action, forced = collection_action(scene, policy)
+            self.assertEqual(forced, bool(selected and grasped and holding))
+            if forced:
+                np.testing.assert_array_equal(action[:3], policy[:3])
+                self.assertAlmostEqual(action[3], -.2, places=6)
+            else:
+                np.testing.assert_array_equal(action, policy)
+        self.assertAlmostEqual(policy[3], .15, places=6)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "DDPG collector integration requires CUDA")
+    def test_executed_commands_and_carry_substeps_survive_mid_grasp_resume(self):
+        def request_open_while_lifting(agent, state, noise):
+            lo, hi = action_bounds(torch.from_numpy(state))
+            action = np.zeros(4, dtype=np.float32)
+            if state[22]:
+                action[2] = min(.45, float(hi[2]))
+                action[3] = float(hi[3])
+            else:
+                action[3] = float(lo[3])
+            return action
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(DDPG, "act", request_open_while_lifting):
+            baseline, restored, free = [Path(tmp) / s for s in ("baseline", "restored", "free")]
+            options = ["--seed", "7", "--aligned-start-probability", "1", "--batch-size", "16",
+                       "--buffer-size", "32", "--her-generation-episodes", "1", "--episode-horizon", "7",
+                       "--max-her-fraction", ".8", "--her-pick-prefixes-per-episode", "0"]
+            for path, chance, steps in ((baseline, 1, 4), (restored, 1, 2), (free, 0, 4)):
+                main(["--out", str(path), "--steps", str(steps), "--aligned-hold-closed-probability", str(chance),
+                      *options])
+            main(["--resume", str(restored), "--steps", "4"])
+            expected = load_resume(baseline, "DDPG")
+            resumed = load_resume(restored, "DDPG")
+            unforced = load_resume(free, "DDPG")
+            self.assertEqual(expected["scene"]["start_kind"], "aligned")
+            self.assertEqual(expected["progress"]["forced_hold_steps"], 3)
+            self.assertEqual(unforced["progress"]["forced_hold_steps"], 0)
+            self.assertGreater(unforced["scene"]["resume_actions"][1][3], 0.)
+            self.assertLess(expected["scene"]["resume_actions"][1][3], 0.)
+            np.testing.assert_array_equal(expected["scene"]["resume_actions"][1][:3],
+                                          unforced["scene"]["resume_actions"][1][:3])
+            for column, duplicate in zip(expected["replay"]["columns"], resumed["replay"]["columns"]):
+                np.testing.assert_array_equal(column, duplicate)
+            np.testing.assert_array_equal(resumed["replay"]["columns"][1], resumed["scene"]["resume_actions"])
+            for (start, action, end), (other_start, other_action, other_end) in zip(
+                    expected["scene"]["episode"], resumed["scene"]["episode"]):
+                self.assertNotIn("_carry_substeps", start)
+                np.testing.assert_array_equal(start["episode_progress"], other_start["episode_progress"])
+                self.assertAlmostEqual(float(end["episode_progress"][0]) - float(start["episode_progress"][0]), 1 / 7)
+                np.testing.assert_array_equal(action, other_action)
+                self.assertEqual(bool(start["holding"][0]), bool(end["_carry_substeps"]))
+                self.assertEqual(len(end["_carry_substeps"]), len(other_end["_carry_substeps"]))
+                for (elapsed, obs, valid), (other_elapsed, other_obs, other_valid) in zip(
+                        end["_carry_substeps"], other_end["_carry_substeps"]):
+                    self.assertEqual((elapsed, valid), (other_elapsed, other_valid))
+                    for key in obs:
+                        np.testing.assert_array_equal(obs[key], other_obs[key])
+            self.assertEqual(json.loads((baseline / "status.json").read_text()),
+                             json.loads((restored / "status.json").read_text()))
+            main(["--resume", str(restored), "--steps", "7"])
+            report = json.loads((restored / "her_episodes.jsonl").read_text())
+            self.assertEqual(report["source_steps"], 7)
+            self.assertTrue(report["source_hold_closed_selected"])
+            placed = [path for path in report["trajectories"]
+                      if path["kind"] == "real_carry_future_goal" and path["used_for_training"]]
+            self.assertEqual(len(placed), 1)
+            self.assertTrue(placed[0]["place"])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "DDPG resume requires CUDA")
+    def test_older_checkpoints_keep_collection_and_reward_rules_on_each_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            main(["--out", tmp, "--steps", "1", "--batch-size", "16", "--buffer-size", "32",
+                  "--episode-horizon", "5", "--aligned-start-probability", "0",
+                  "--aligned-hold-closed-probability", "0", "--weight-pick-collision", "0"])
+            config = json.loads((path / "config.json").read_text())
+            for name in ("her_strategy", "aligned_hold_closed_probability", "protect_her_buffer",
+                         "weight_pick_collision", "her_pick_prefixes_per_episode", "her_future_goals_per_carry",
+                         "noise_theta"):
+                del config[name]
+            (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+            checkpoint = load_resume(path, "DDPG")
+            del checkpoint["her_strategy"]
+            save_resume(path, "DDPG", checkpoint)
+            with patch("goal_relabel_trial.train.generate", return_value=[]) as legacy, \
+                    patch("ddpg_goal_relabel.train.finish_ddpg_hindsight") as fresh:
+                main(["--resume", tmp, "--steps", "5"])
+                main(["--resume", tmp, "--steps", "10"])
+            self.assertEqual(legacy.call_count, 2)
+            fresh.assert_not_called()
+            config = json.loads((path / "config.json").read_text())
+            self.assertEqual(config["her_strategy"], "legacy")
+            self.assertEqual(config["aligned_hold_closed_probability"], 0.)
+            self.assertEqual(config["weight_pick_collision"], 0.)
+            self.assertTrue(config["protect_her_buffer"])
+
+
+if __name__ == "__main__":
+    unittest.main()

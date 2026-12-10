@@ -45,8 +45,8 @@ class ReplayTests(unittest.TestCase):
             baseline, resumed = (Path(tmp) / s for s in ("baseline", "resumed"))
             options = ["--seed", "7", "--batch-size", "32", "--buffer-size", "128",
                        "--her-generation-episodes", "2", "--checkpoint-every", "52"]
-            generate = "goal_relabel_trial.train.generate"
-            with patch(generate, return_value=grasp_path("place")):
+            generate = "ddpg_goal_relabel.hindsight.generate"
+            with patch(generate, return_value=grasp_path("place")[:1]):
                 main(["--out", str(baseline), "--max-steps", "210", *options])
             sample = OUNoise.sample
             calls = 0
@@ -58,14 +58,14 @@ class ReplayTests(unittest.TestCase):
                     signal.raise_signal(signal.SIGINT)
                 return sample(noise)
 
-            with patch.object(OUNoise, "sample", interrupt_during_step), patch(generate, return_value=grasp_path("place")):
+            with patch.object(OUNoise, "sample", interrupt_during_step), patch(generate, return_value=grasp_path("place")[:1]):
                 main(["--out", str(resumed), "--max-steps", "180", *options])
             status = json.loads((resumed / "status.json").read_text())
             self.assertEqual((status["status"], status["steps"]), ("interrupted", 137))
             for name in ("progress.jsonl", "her_episodes.jsonl"):
                 with (resumed / name).open("ab") as log:
                     log.write(b"unfinished row after last durable checkpoint")
-            with patch(generate, return_value=grasp_path("place")):
+            with patch(generate, return_value=grasp_path("place")[:1]):
                 main(["--resume", str(resumed), "--max-steps", "210"])
             self.assertEqual(json.loads((baseline / "status.json").read_text()),
                              json.loads((resumed / "status.json").read_text()))
@@ -177,13 +177,14 @@ class ReplayTests(unittest.TestCase):
             with self.subTest(limit=limit, fraction=fraction), tempfile.TemporaryDirectory() as tmp:
                 # Supply the same verified candidate each time the generator is called,
                 # independent of whether the initial random policy happens to grasp.
-                with patch("goal_relabel_trial.train.generate", return_value=grasp_path("place")) as generator, \
+                with patch("ddpg_goal_relabel.hindsight.generate", return_value=grasp_path("place")[:1]) as generator, \
                         patch.object(ReplayBuffer, "sample_prioritized", autospec=True,
                                      side_effect=ReplayBuffer.sample_prioritized) as per_sample, \
                         patch.object(ReplayBuffer, "update_priorities", autospec=True,
                                      side_effect=ReplayBuffer.update_priorities) as write_priorities:
                     main(["--out", tmp, "--steps", "200", "--her-generation-episodes", str(limit),
-                          "--max-her-fraction", str(fraction), "--batch-size", "64", "--seed", "7"])
+                          "--max-her-fraction", str(fraction), "--batch-size", "64", "--seed", "7",
+                          "--aligned-start-probability", "0"])
                 with (Path(tmp) / "her_episodes.jsonl").open(encoding="utf-8") as log:
                     reports = [json.loads(line) for line in log]
                 self.assertGreaterEqual(len(reports), 2)
@@ -197,7 +198,8 @@ class ReplayTests(unittest.TestCase):
                     self.assertEqual(used, admitted if row["episode_number"] == 1 else 0)
                 with (Path(tmp) / "progress.jsonl").open(encoding="utf-8") as log:
                     episodes = [json.loads(line) for line in log]
-                self.assertEqual(episodes[-1]["her_transitions_added"], 2 * admitted)
+                self.assertEqual(episodes[-1]["her_transitions_added"], admitted)
+                self.assertEqual(episodes[-1]["her_pick_prefix_transitions"], admitted)
                 self.assertEqual(episodes[-1]["her_draws_this_episode"] > 0, bool(admitted))
                 self.assertEqual(episodes[-1]["her_replay_stages"]["grasped"], admitted)
                 self.assertGreater(episodes[0]["updates"], 0)

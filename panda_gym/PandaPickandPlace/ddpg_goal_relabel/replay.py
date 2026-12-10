@@ -1,4 +1,4 @@
-"""Uniform and prioritized DDPG replay with a capped share of protected HER paths."""
+"""Uniform and prioritized DDPG replay with a capped share of HER paths."""
 
 from collections import deque
 from fractions import Fraction
@@ -6,7 +6,8 @@ from fractions import Fraction
 import numpy as np
 import torch
 
-from goal_relabel_trial.train import ACTION_DIM, STATE_DIM, encode_hindsight
+from goal_relabel_trial.synthetic import GOAL_RADIUS
+from goal_relabel_trial.train import ACTION_DIM, STATE_DIM, _actions_in_support, encode, encode_hindsight
 from goal_relabel_trial.relative_geometry import HEAD_GEOMETRY_DIMS
 
 
@@ -15,7 +16,7 @@ DEFAULT_MAX_HER_FRACTION = 0.25
 
 class ReplayBuffer:
     def __init__(self, capacity, rng, *, alpha=0.6, epsilon=1e-6, head_geometry="none",
-                 max_her_fraction=DEFAULT_MAX_HER_FRACTION):
+                 max_her_fraction=DEFAULT_MAX_HER_FRACTION, protect_her=True):
         if capacity < 1:
             raise ValueError("Replay capacity must be positive.")
         self.capacity = capacity
@@ -49,6 +50,10 @@ class ReplayBuffer:
         self._is_her = np.empty(capacity, dtype=bool)
         self._real_fifo = deque()
         self._her_fifo = deque()  # Each entry owns every physical slot of a single successful path.
+        self.protect_her = protect_her
+        # Cross-source age matters only when an ordinary real transition may evict HER.
+        self._insertion_order = None if protect_her else np.empty(capacity, dtype=np.int64)
+        self._next_order = 0
         self._free = list(reversed(range(capacity)))
         # A dense list of occupied slots supports uniform sampling even after
         # an entire HER path is removed to admit a single successful real step.
@@ -67,6 +72,7 @@ class ReplayBuffer:
             "priorities": self._mass[self._leaf_start + active], "max_priority": self._max_mass_seen,
             "free": np.asarray(self._free, dtype=np.intp), "real_fifo": np.asarray(self._real_fifo, dtype=np.intp),
             "her_fifo": list(self._her_fifo), "rng": self.rng.bit_generator.state,
+            "insertion_order": None if self.protect_her else self._insertion_order[active],
             "her_paths_evicted": self.her_paths_evicted, "real_grasp_evictions": self.real_grasp_evictions,
             "her_paths_rejected_by_cap": self.her_paths_rejected_by_cap,
         }
@@ -75,6 +81,12 @@ class ReplayBuffer:
         active = state["active"]
         if len(active) + len(state["free"]) != self.capacity:
             raise ValueError("Saved replay buffer capacity differs from the training configuration.")
+        if not self.protect_her:
+            order = state.get("insertion_order")
+            if order is None or len(order) != len(active):
+                raise ValueError("Global FIFO requires a checkpoint saved with HER protection disabled.")
+            self._insertion_order[active] = order
+            self._next_order = int(np.max(order, initial=-1)) + 1
         self._size = len(active)
         self._active_slots[:self._size] = active
         self._active_positions.fill(-1)
@@ -109,6 +121,9 @@ class ReplayBuffer:
         for storage, values in zip(self._data, columns):
             storage[slots] = values
         self._is_her[slots] = is_her
+        if not self.protect_her:
+            self._insertion_order[slots] = self._next_order
+            self._next_order += 1
         self._active_slots[self._size:self._size + count] = slots
         self._active_positions[slots] = np.arange(self._size, self._size + count)
         self._size += count
@@ -129,6 +144,25 @@ class ReplayBuffer:
     def _evict_her_path(self):
         self._release(self._her_fifo.popleft())
         self.her_paths_evicted += 1
+
+    def _make_room(self, count, *, real_grasp=False):
+        excess = self._size + count - self.capacity
+        real_slots = []
+        while excess > 0:
+            evict_her = real_grasp and bool(self._her_fifo)
+            if not self.protect_her and self._her_fifo:
+                first_her = self._her_fifo[0][0]
+                evict_her = (not self._real_fifo or
+                             self._insertion_order[first_her] < self._insertion_order[self._real_fifo[0]])
+            if evict_her:
+                excess -= len(self._her_fifo[0])
+                self._evict_her_path()
+                self.real_grasp_evictions += int(real_grasp)
+            else:
+                real_slots.append(self._real_fifo.popleft())
+                excess -= 1
+        if real_slots:
+            self._release(real_slots)
 
     def _set_masses(self, slots, masses):
         nodes = slots + self._leaf_start
@@ -154,12 +188,7 @@ class ReplayBuffer:
             grasp_success = grasp_success.detach().cpu().numpy()
         successes = np.broadcast_to(np.asarray(grasp_success, dtype=bool).reshape(-1), (len(columns[0]),))
         for transition, confirmed in zip(zip(*columns), successes):
-            if self._size == self.capacity:
-                if confirmed and self._her_fifo:
-                    self._evict_her_path()
-                    self.real_grasp_evictions += 1
-                else:
-                    self._release([self._real_fifo.popleft()])
+            self._make_room(1, real_grasp=confirmed)
             slots = self._store(transition, 1, is_her=False)
             self._real_fifo.append(slots[0])
 
@@ -182,18 +211,51 @@ class ReplayBuffer:
             [path], "cpu", bounded_actions=True, head_geometry=self.head_geometry)
         columns = tuple(column.squeeze(1).numpy() for column in (states, actions, rewards, next_states, terminals))
         count = len(path)
-        if len(states) != count or terminals[:-1].any() or not all(np.isfinite(col).all() for col in columns):
+        if len(states) != count or terminals[:-1].any():
             return 0
+        return self._admit_her(columns)
 
+    def add_future_place_path(self, path):
+        """Store a measured, continuously held transport segment with its relabelled goal."""
+        if not path or path[-1].event != "place":
+            return 0
+        goal = path[0].obs["desired_goal"]
+        if (not np.isfinite(goal).all() or
+                np.linalg.norm(path[0].obs["achieved_goal"] - goal) <= GOAL_RADIUS):
+            return 0
+        states, next_states = [], []
+        for i, item in enumerate(path):
+            last = i == len(path) - 1
+            if (item.mode != "place" or item.event != ("place" if last else "move")
+                    or item.terminated != last or item.timed_out or item.collision_phase is not None
+                    or not all(np.array_equal(obs["holding"], [True]) and np.array_equal(obs["desired_goal"], goal)
+                               for obs in (item.obs, item.next_obs))
+                    or (i and (item.starts_trajectory or item.episode_step != path[i - 1].episode_step + 1))):
+                return 0
+            state = encode(item.obs, head_geometry=self.head_geometry)
+            if i and not np.array_equal(state, next_states[-1]):
+                return 0
+            states.append(state)
+            next_states.append(encode(item.next_obs, head_geometry=self.head_geometry))
+        if (not np.linalg.norm(path[-1].next_obs["achieved_goal"] - goal) < GOAL_RADIUS
+                or not _actions_in_support(path)):
+            return 0
+        # Use the exact executed actions, including a forced close when the episode used it.
+        return self._admit_her((np.stack(states), np.stack([t.action for t in path]),
+                                np.asarray([t.reward for t in path]), np.stack(next_states),
+                                np.asarray([t.terminated for t in path])))
+
+    def _admit_her(self, columns):
+        if not all(np.isfinite(col).all() for col in columns):
+            return 0
+        count = len(columns[0])
         budget = self._her_budget()
         if count > budget:
             self.her_paths_rejected_by_cap += 1
             return 0
         while self.her_size + count > budget:
             self._evict_her_path()
-        excess = self._size + count - self.capacity
-        if excess > 0:
-            self._release([self._real_fifo.popleft() for _ in range(excess)])
+        self._make_room(count)
         self._her_fifo.append(self._store(columns, count, is_her=True))
         return count
 

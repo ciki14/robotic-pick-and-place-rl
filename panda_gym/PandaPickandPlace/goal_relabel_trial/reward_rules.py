@@ -18,6 +18,7 @@ class RewardWeights:
     distance: float = 1.0
     timeout: float = 20.0
     drop: float | None = 15.0  # None selects the reward semantics of older checkpoints.
+    pick_collision: float = 5.0
 
     def __post_init__(self):
         if any(not math.isfinite(val) or val < 0 for key, val in vars(self).items()
@@ -46,7 +47,7 @@ def reward_costs(action, dt, weights=DEFAULT_WEIGHTS):
             weights.time * dt)
 
 
-def reward_for_step(action, dt, *, collision=False, grasp=False, dropped=False, placed=False, timeout=False,
+def reward_for_step(action, dt, *, collision=False, pick_collision=False, grasp=False, dropped=False, placed=False, timeout=False,
                     distance=None, weights=DEFAULT_WEIGHTS):
     """Settle one step. A last-step grasp still earns its bonus on an unfinished task."""
     reward = -sum(reward_costs(action, dt, weights))
@@ -57,7 +58,7 @@ def reward_for_step(action, dt, *, collision=False, grasp=False, dropped=False, 
     if collision:
         # A prohibited contact invalidates successes on this action. The task
         # deadline still applies even when the last action also made contact.
-        return reward - weights.collision - weights.timeout * timeout
+        return reward - weights.collision - weights.pick_collision * pick_collision - weights.timeout * timeout
     reward += weights.grasp * grasp
     if placed:
         return reward + weights.place

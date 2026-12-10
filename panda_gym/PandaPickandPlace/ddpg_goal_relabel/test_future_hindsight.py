@@ -1,0 +1,170 @@
+import io
+import json
+import sys
+import unittest
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ddpg_goal_relabel.hindsight import finish_ddpg_hindsight, future_place_paths
+from ddpg_goal_relabel.replay import ReplayBuffer
+from ddpg_goal_relabel.train import record_donor_step
+from goal_relabel_trial.action_bounds import bounds_numpy
+from goal_relabel_trial.aligned_reset import try_aligned_start
+from goal_relabel_trial.object_observation import make_env
+from goal_relabel_trial.reward_rules import DEFAULT_WEIGHTS, reward_for_step
+from goal_relabel_trial.train import HER_METRICS, donor_frame, encode
+
+
+def frame(x, step, held=True, speed=0.):
+    physical = np.zeros(19, dtype=np.float32)
+    physical[:3] = physical[7:10] = [x, 0., .05]
+    physical[6] = .04 if held else .08
+    physical[13:16] = [speed, 1., 2.]
+    return {"observation": physical, "object_size": np.full(3, .04, dtype=np.float32),
+            "gripper_quat": np.array([0., 0., 0., 1.]), "holding": np.array([held]),
+            "achieved_goal": physical[7:10].copy(), "desired_goal": np.array([.1, .1, .1], dtype=np.float32),
+            "episode_progress": np.array([step / 100], dtype=np.float32)}
+
+
+def donor():
+    # During the third action the box enters the goal radius before bilateral
+    # finger load is verified, then continues on to the furthest recorded target.
+    open_, start, middle, end = frame(0, 0, False), frame(0, 1), frame(.028, 2), frame(.11, 3)
+    grasp = {**start, "_grasp_event": True, "_step_duration": .04}
+    first = {**middle, "_carry_substeps": [(.04, middle, True)], "_carry_continuous": True,
+             "_step_duration": .04}
+    samples = [(.012, frame(.065, 3, speed=2.), False), (.016, frame(.068, 3, speed=7.), True),
+               (.04, end, True)]
+    last = {**end, "_carry_substeps": samples, "_carry_continuous": True, "_step_duration": .04}
+    close = np.array([0., 0., 0., -.2], dtype=np.float32)
+    carry = np.array([.23, .05, -.13, -.09], dtype=np.float32)
+    return [(open_, close, grasp), (start, carry, first), (middle, carry * .5, last)]
+
+
+class FutureHindsightTests(unittest.TestCase):
+    def test_real_bullet_rerun_at_future_goal_reproduces_her_samples(self):
+        rng = Mock()
+        rng.choice.return_value = [-1]
+        with closing(make_env("PandaPickAndPlaceDense-v3")) as env:
+            obs, _ = env.reset(seed=0)
+            obs, aligned = try_aligned_start(env, obs, 0)
+            self.assertTrue(aligned)
+            scene = SimpleNamespace(episode=[], env=env)
+            env.record_carry_substeps = True
+            for step in range(8):
+                low, high = bounds_numpy(obs["observation"][:3], obs["observation"][6])
+                command = np.array([0., 0., min(.5, high[2]) if step else 0., low[3]], dtype=np.float32)
+                before = donor_frame(env, obs)
+                obs, _, end, truncated, info = env.step(command)
+                record_donor_step(scene, before, command, obs, info, end, truncated, real_future=True)
+                if end or truncated:
+                    break
+            path, grasp_step, _, _ = next(future_place_paths(scene.episode, rng, reward_type="dense"))
+            replay = ReplayBuffer(64, np.random.default_rng(42), max_her_fraction=1., head_geometry="both")
+            self.assertEqual(replay.add_future_place_path(path), len(path))
+
+            obs, _ = env.reset(seed=0)
+            obs, aligned = try_aligned_start(env, obs, 0)
+            self.assertTrue(aligned)
+            env.record_carry_substeps = False
+            env.unwrapped.task.goal = path[0].obs["desired_goal"].copy()
+            for step, (_, command, _) in enumerate(scene.episode, 1):
+                obs, reward, terminated, truncated, info = env.step(command)
+                if step > grasp_step:
+                    t = path[step - grasp_step - 1]
+                    np.testing.assert_array_equal(encode(obs, head_geometry="both"),
+                                                  encode(t.next_obs, head_geometry="both"))
+                    self.assertAlmostEqual(reward, t.reward)
+                    self.assertEqual(info["step_duration"], t.elapsed_s)
+                    self.assertEqual(terminated, t.terminated)
+                if terminated or truncated:
+                    break
+            self.assertTrue(info["place_event"])
+            self.assertEqual(step, path[-1].episode_step)
+
+    def test_exact_physical_substep_and_reward_at_first_loaded_hit(self):
+        source = donor()
+        rng = Mock()
+        rng.choice.return_value = [-1]
+        path, grasp, goal_step, goal_time = next(future_place_paths(source, rng, reward_type="dense"))
+        self.assertEqual((grasp, goal_step, goal_time), (1, 3, .04))
+        self.assertEqual([(t.event, t.episode_step, t.terminated) for t in path],
+                         [("move", 2, False), ("place", 3, True)])
+        self.assertEqual([t.elapsed_s for t in path], [.04, .016])
+        target = source[-1][2]["achieved_goal"]
+        rows = [source[1][2], source[2][2]["_carry_substeps"][1][1]]
+        for i, (t, expected) in enumerate(zip(path, rows)):
+            self.assertEqual(t.starts_trajectory, i == 0)
+            self.assertFalse(any(key.startswith("_") for key in t.next_obs))
+            for key, value in t.next_obs.items():
+                np.testing.assert_array_equal(value, target if key == "desired_goal" else expected[key])
+            np.testing.assert_array_equal(t.action, source[i + 1][1])
+            self.assertFalse(np.shares_memory(t.action, source[i + 1][1]))
+            self.assertAlmostEqual(t.reward, reward_for_step(t.action, t.elapsed_s, placed=t.terminated,
+                distance=np.linalg.norm(expected["achieved_goal"] - target)))
+        self.assertEqual(source[0][0]["desired_goal"][0], np.float32(.1))
+
+    def test_no_target_inside_start_tolerance_or_outside_goal_space(self):
+        source = donor()
+        after = source[-1][2]
+        for x, z in ((.049, .05), (.18, .05), (.08, .015), (.08, .25)):
+            candidate = frame(x, 3)
+            candidate["achieved_goal"][2] = z
+            after["_carry_substeps"] = [(.04, candidate, True)]
+            self.assertEqual(list(future_place_paths(source, np.random.default_rng(42))), [])
+
+    def test_gap_collision_drop_or_uncertified_source_is_not_relabelled(self):
+        for index, key, value in ((0, "_grasp_event", False), (1, "_carry_continuous", False),
+                                  (1, "_carry_substeps", []), (1, "_terminated", True),
+                                  (2, "_collision", True), (2, "_drop_event", True)):
+            with self.subTest(key=key):
+                source = donor()
+                source[index][2][key] = value
+                self.assertEqual(list(future_place_paths(source, np.random.default_rng(0))), [])
+
+    def test_goal_count_and_duplicate_positions(self):
+        source = donor()
+        samples = source[-1][2]["_carry_substeps"]
+        samples.insert(2, (.02, samples[1][1], True))
+        rng = np.random.default_rng(0)
+        self.assertEqual(list(future_place_paths(source, rng, max_goals=0)), [])
+        paths = list(future_place_paths(source, rng, max_goals=10))
+        self.assertEqual(len(paths), 2)
+        self.assertEqual(len({tuple(path[0].obs["desired_goal"]) for path, *_ in paths}), 2)
+
+    def test_usable_carry_precedes_release_and_report_counts_only_admitted_stages(self):
+        source = donor()
+        source.append((frame(.11, 3), np.zeros(4, dtype=np.float32),
+                       {**frame(.12, 4, held=False), "_drop_event": True}))
+        scene = SimpleNamespace(episode=source, episode_start_step=0, seed=18,
+                                start_kind="aligned", hold_closed_selected=True,
+                                env=SimpleNamespace(episode_horizon=100))
+        args = SimpleNamespace(reward="sparse", weights=DEFAULT_WEIGHTS,
+                               her_pick_prefixes_per_episode=2, her_future_goals_per_carry=1)
+        for admit in (False, True):
+            replay = ReplayBuffer(64, np.random.default_rng(42), max_her_fraction=float(admit))
+            counts, log = dict.fromkeys(HER_METRICS, 0), io.StringIO()
+            with patch("ddpg_goal_relabel.hindsight.generate", return_value=[]) as generated:
+                written = finish_ddpg_hindsight(scene, 4, args, counts, log, episode_number=1,
+                                                keep_probability=1., replay=replay)
+            self.assertEqual(generated.call_args.kwargs["max_place_steps"], 0)
+            report = json.loads(log.getvalue())
+            self.assertEqual(report["training_trajectories"], int(admit))
+            item, = report["trajectories"]
+            self.assertEqual(item["kind"], "real_carry_future_goal")
+            self.assertTrue(report["source_hold_closed_selected"])
+            self.assertEqual(item["source_grasp_step"], 1)
+            self.assertEqual(counts["her_sources_with_output"], 1)
+            self.assertEqual(counts["her_sources_without_output"], 0)
+            self.assertEqual(counts["her_ppo_grasped_trajectories"], 0)
+            self.assertEqual(counts["her_ppo_placed_trajectories"], int(admit))
+            self.assertEqual(written, item["transitions"] if admit else 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
