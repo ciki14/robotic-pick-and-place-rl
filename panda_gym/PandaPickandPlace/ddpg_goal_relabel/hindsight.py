@@ -1,9 +1,11 @@
 """DDPG hindsight from a verified pick prefix or a physically recorded carry."""
 
 import json
+from functools import partial
 
 import numpy as np
 
+from ddpg_goal_relabel.pick_motion import has_pick_jitter
 from goal_relabel_trial.reward_rules import DEFAULT_WEIGHTS, reward_for_step
 from goal_relabel_trial.synthetic import GOAL_HEIGHT_RANGE, GOAL_RADIUS, SPAWN_HALF_SIDE, SyntheticTransition, generate
 from goal_relabel_trial.train import hindsight_episode_report, record_hindsight, record_skipped_hindsight
@@ -109,20 +111,33 @@ def stage_keep_probabilities(args, episode_number):
                       args.her_future_goals_per_carry))
 
 
+def pick_jitter_stats(checked=0, rejected=0):
+    """Only physically verified pick candidates tested by the filter enter the denominator."""
+    return {"her_pick_jitter_checked": checked, "her_pick_jitter_rejected": rejected,
+            "her_pick_jitter_rejection_rate": rejected / checked if checked else None}
+
+
 def finish_ddpg_hindsight(scene, completed, args, counts, log, *, episode_number, pick_keep, place_keep, replay):
     """Apply the DDPG generation cutoff and quota to each complete pick or real-carry path."""
     if not (pick_keep or place_keep):
         record_skipped_hindsight(scene, completed, episode_number, counts, log,
-                                 pick_keep_probability=pick_keep, place_keep_probability=place_keep)
+                                 pick_keep_probability=pick_keep, place_keep_probability=place_keep,
+                                 her_pick_prefix_trajectories=0, her_pick_prefix_transitions=0, **pick_jitter_stats())
         return 0
     pick_seed, select_seed, future_seed = np.random.SeedSequence(scene.seed).spawn(3)
     selector = np.random.default_rng(select_seed)
     diagnostics = {}
     items = []
     if pick_keep:
+        reject_prefix = None
+        if args.her_pick_filter_jitter:
+            reject_prefix = partial(has_pick_jitter, window_steps=args.her_pick_jitter_window_steps,
+                                    min_excursion=args.her_pick_jitter_min_excursion,
+                                    max_net_ratio=args.her_pick_jitter_max_net_ratio)
         items = generate(scene.episode, np.random.default_rng(pick_seed),
                          max_grasps=args.her_pick_prefixes_per_episode, max_place_steps=0,
                          reward_type=args.reward, weights=args.weights, bounded_actions=True, diagnostics=diagnostics,
+                         reject_pick_prefix=reject_prefix,
                          episode_start_step=scene.episode_start_step,
                          episode_horizon=scene.env.episode_horizon - scene.episode_start_step)
         if not items and not diagnostics:
@@ -132,6 +147,9 @@ def finish_ddpg_hindsight(scene, completed, args, counts, log, *, episode_number
                                 selection_rng=selector, skipped_paths=skipped, bounded_actions=True,
                                 admit_path=replay.add_hindsight_path, quota_skipped_paths=over_quota)
     written = len(admitted)
+    checked, rejected = diagnostics.get("pick_jitter_checked", 0), diagnostics.get("pick_jitter", 0)
+    counts["her_pick_jitter_checked"] = counts.get("her_pick_jitter_checked", 0) + checked
+    counts["her_pick_jitter_rejected"] = counts.get("her_pick_jitter_rejected", 0) + rejected
     counts["her_pick_prefix_transitions"] = counts.get("her_pick_prefix_transitions", 0) + written
     counts["her_pick_prefix_trajectories"] = counts.get("her_pick_prefix_trajectories", 0) + len(selected)
     report = None
@@ -140,6 +158,9 @@ def finish_ddpg_hindsight(scene, completed, args, counts, log, *, episode_number
                                           quota_skipped_paths=over_quota)
         for trajectory in report["trajectories"]:
             trajectory["kind"] = "pick_prefix"
+        report["rejected_candidates"]["pick_jitter"] = rejected
+        report.update(her_pick_prefix_trajectories=len(selected), her_pick_prefix_transitions=written,
+                      **pick_jitter_stats(checked, rejected))
         report.update(completed_at_policy_step=completed, episode_number=episode_number,
                       keep_probability=args.her_keep_probability, pick_keep_probability=pick_keep,
                       place_keep_probability=place_keep, generation_attempted=True,
