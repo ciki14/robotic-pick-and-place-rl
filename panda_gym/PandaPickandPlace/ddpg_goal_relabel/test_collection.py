@@ -110,7 +110,8 @@ class CollectionTests(unittest.TestCase):
             no_place = Path(tmp) / "no_place"
             main(["--out", str(no_place), "--steps", "4", "--seed", "7", "--batch-size", "16",
                   "--buffer-size", "32", "--aligned-start-probability", "1", "--aligned-hold-closed-probability", "1",
-                  "--her-place-keep-probability", "0", "--pick-demo-probability", "0"])
+                  "--her-pick-keep-probability", "0", "--her-place-keep-probability", "0",
+                  "--pick-demo-probability", "0"])
             snapshot = load_resume(no_place, "DDPG")
             self.assertTrue(snapshot["scene"]["obs"]["holding"][0])
             self.assertEqual(snapshot["scene"]["episode"], [])

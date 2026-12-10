@@ -201,10 +201,12 @@ class FutureHindsightTests(unittest.TestCase):
     def test_holding_segment_without_grasp_frame_reaches_replay_from_any_start(self):
         source = donor()[1:]
         args = SimpleNamespace(**DEFAULTS, weights=DEFAULT_WEIGHTS)
-        for start_kind in ("natural", "aligned", "demo"):
-            with self.subTest(start_kind=start_kind):
+        for start_kind, demo_selected in (("natural", False), ("aligned", False), ("aligned", True), ("demo", True)):
+            with self.subTest(start_kind=start_kind, demo_selected=demo_selected):
                 scene = SimpleNamespace(episode=source, episode_start_step=8, seed=18, start_kind=start_kind,
                                         env=SimpleNamespace(episode_horizon=100))
+                if start_kind != "demo":  # Historical demos encoded the controller in start_kind.
+                    scene.pick_demo_selected = demo_selected
                 counts, log = dict.fromkeys(HER_METRICS, 0), io.StringIO()
                 replay = ReplayBuffer(64, np.random.default_rng(42), max_her_fraction=1.)
                 written = finish_ddpg_hindsight(scene, 10, args, counts, log, episode_number=1,
@@ -214,6 +216,7 @@ class FutureHindsightTests(unittest.TestCase):
                 report = json.loads(log.getvalue())
                 item, = report["trajectories"]
                 self.assertEqual(report["source_start_kind"], start_kind)
+                self.assertEqual(report["source_pick_demo_selected"], demo_selected)
                 self.assertIsNone(item["source_grasp_step"])
                 self.assertEqual(item["source_carry_start_step"], 9)
 
