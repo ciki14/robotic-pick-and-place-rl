@@ -135,14 +135,16 @@ def record_donor_step(scene, before, action, obs, info, terminated, truncated, *
     scene.episode.append((before, action.copy(), after))
 
 
-def save_checkpoint(path, agent, steps, episodes, episode_horizon, her_strategy):
+def save_checkpoint(path, agent, steps, episodes, episode_horizon, her_strategy, algorithm="DDPG"):
     tmp = path.with_suffix(".tmp")
+    networks = ["actor", "critic", "target_actor", "target_critic"]
+    if algorithm == "TD3":
+        networks.extend(("critic2", "target_critic2"))
     torch.save({
-        "algorithm": "DDPG", "state_dim": STATE_DIM, "observation_layout": INPUT_LAYOUT,
+        "algorithm": algorithm, "state_dim": STATE_DIM, "observation_layout": INPUT_LAYOUT,
         "hidden_sizes": HIDDEN_SIZES, "head_geometry": agent.actor.head_geometry, "steps": steps, "episodes": episodes,
         "episode_horizon": episode_horizon, "her_strategy": her_strategy,
-        "actor": agent.actor.state_dict(), "critic": agent.critic.state_dict(),
-        "target_actor": agent.target_actor.state_dict(), "target_critic": agent.target_critic.state_dict(),
+        **{name: getattr(agent, name).state_dict() for name in networks},
     }, tmp)
     tmp.replace(path)
 
@@ -212,7 +214,7 @@ class TrainingProgress:
 TRAINING_COMPONENTS = ("actor", "critic", "target_actor", "target_critic", "actor_optimizer", "critic_optimizer")
 
 
-def train(args):
+def train(args, *, algorithm="DDPG"):
     device = torch.device(args.device)
     if device.type != "cuda" or not torch.cuda.is_available():
         raise RuntimeError("Training requires an available CUDA GPU.")
@@ -227,10 +229,17 @@ def train(args):
                           max_her_fraction=args.max_her_fraction, protect_her=args.protect_her_buffer,
                           protect_demo=args.protect_demo_buffer)
     noise = OUNoise(noise_seed, sigma=args.noise_sigma, theta=args.noise_theta)
-    agent = DDPG(device, args.actor_lr, args.critic_lr, args.gamma, args.tau, head_geometry=args.head_geometry)
+    if algorithm == "TD3":
+        from ddpg_goal_relabel.train_td3 import Calibration, import_ddpg
+        from ddpg_goal_relabel.td3_agent import TD3
+        agent = TD3(device, args.actor_lr, args.critic_lr, args.gamma, args.tau, head_geometry=args.head_geometry,
+                    policy_delay=args.policy_delay, target_noise=args.target_noise, noise_clip=args.noise_clip)
+    else:
+        agent = DDPG(device, args.actor_lr, args.critic_lr, args.gamma, args.tau, head_geometry=args.head_geometry)
     args.weights = RewardWeights(**{f.name: getattr(args, "weight_" + f.name) for f in fields(RewardWeights)})
     env_id = "PandaPickAndPlaceDense-v3" if args.reward == "dense" else "PandaPickAndPlace-v3"
-    saved = load_resume(args.out, "DDPG") if args.resume else None
+    saved = load_resume(args.out, algorithm) if args.resume else None
+    calibration = Calibration(args, env_id, saved) if algorithm == "TD3" and args.mc else None
     her_strategy = saved.get("her_strategy", "legacy") if saved is not None else ALIGNED_RLFD_STRATEGY
     if her_strategy not in ("legacy", PICK_HER_STRATEGY, RLFD_STRATEGY, ALIGNED_RLFD_STRATEGY):
         raise ValueError(f"Unknown DDPG checkpoint HER strategy {her_strategy!r}")
@@ -239,7 +248,7 @@ def train(args):
     config = {
         **{k: v for k, v in vars(args).items() if k != "resume"}, "out": str(args.out),
         "weights": asdict(args.weights), "environment": env_id,
-        "algorithm": "DDPG", "device_name": torch.cuda.get_device_name(device),
+        "algorithm": algorithm, "device_name": torch.cuda.get_device_name(device),
         "observation_layout": INPUT_LAYOUT, "state_dim": STATE_DIM, "encoded_state_dim": agent.actor.encoded_dim,
         "hidden_sizes": HIDDEN_SIZES,
         "training_start": training_start(args),
@@ -264,7 +273,7 @@ def train(args):
         config = {k: v for k, v in config.items() if not k.startswith("her_pick_")}
         config["her_schedule"] = "Only real continuous carries are eligible for future-goal place HER."
         config["pick_demo_eligibility"] = "verified_aligned" if her_strategy == ALIGNED_RLFD_STRATEGY else "natural"
-        config["pick_training"] = "Real transitions from policy actions and scripted grasps, using the DDPG objective."
+        config["pick_training"] = f"Real transitions from policy actions and scripted grasps, using the {algorithm} objective."
     else:
         config["pick_demo_probability"] = 0.0
     run = TrainingProgress(**saved["progress"]) if saved is not None else TrainingProgress()
@@ -272,19 +281,26 @@ def train(args):
         raise ValueError(f"--max-steps must be at least the {run.steps} steps already saved.")
     if saved is not None:
         # Older runs recorded only natural starts and episode-level grasp statistics.
+        if "warm_start_source_steps" in saved:
+            config["warm_start_source_steps"] = saved["warm_start_source_steps"]
         run.natural.setdefault("episodes", run.episodes)
         if "aligned_policy" not in saved["progress"]:
             run.aligned_policy = run.aligned.copy()  # Historical demos all used natural starts.
         if "grasp_events" not in saved["progress"]:
             run.event_counts_from_step = run.steps
-        for name in TRAINING_COMPONENTS:
-            getattr(agent, name).load_state_dict(saved["agent"][name])
+        if algorithm == "TD3":
+            agent.load_state_dict(saved["agent"])
+        else:
+            for name in TRAINING_COMPONENTS:
+                getattr(agent, name).load_state_dict(saved["agent"][name])
         replay.load_state_dict(saved["replay"])
         noise.state[:] = saved["noise_state"]
         noise.rng.bit_generator.state = saved["noise_rng"]
     else:
-        save_checkpoint(args.out / "initial.pt", agent, 0, 0, args.episode_horizon, her_strategy)
-    print(f"DDPG on {torch.cuda.get_device_name(device)} ({device}), {run.steps}/{args.steps} steps in {args.out}",
+        if algorithm == "TD3" and args.warm_start_ddpg:
+            config["warm_start_source_steps"] = import_ddpg(args, agent, replay)
+        save_checkpoint(args.out / "initial.pt", agent, 0, 0, args.episode_horizon, her_strategy, algorithm)
+    print(f"{algorithm} on {torch.cuda.get_device_name(device)} ({device}), {run.steps}/{args.steps} steps in {args.out}",
           flush=True)
     if use_demos:
         eligibility = "per verified aligned reset" if her_strategy == ALIGNED_RLFD_STRATEGY else "per real episode"
@@ -309,6 +325,8 @@ def train(args):
             progress = stack.enter_context(open_run_log(args.out / "progress.jsonl", offsets.get("progress")))
             her_log = (stack.enter_context(open_run_log(args.out / "her_episodes.jsonl", offsets.get("her")))
                        if args.synthetic else None)
+            mc_log = (stack.enter_context(open_run_log(args.out / "mc_metrics.jsonl", offsets.get("mc")))
+                      if calibration is not None else None)
             write_json(args.out / "config.json", config)
             last_frame = time.monotonic()
             start_time = last_frame - run.elapsed_s
@@ -319,9 +337,15 @@ def train(args):
                 positions = {"progress": log_offset(progress)}
                 if her_log is not None:
                     positions["her"] = log_offset(her_log)
-                save_resume(args.out, "DDPG", {
+                if mc_log is not None:
+                    positions["mc"] = log_offset(mc_log)
+                save_resume(args.out, algorithm, {
                     "steps": run.steps, "progress": asdict(run), "scene": scene_state(scene),
-                    "agent": {name: getattr(agent, name).state_dict() for name in TRAINING_COMPONENTS},
+                    "agent": (agent.state_dict() if algorithm == "TD3" else
+                              {name: getattr(agent, name).state_dict() for name in TRAINING_COMPONENTS}),
+                    **({"mc": calibration.state} if calibration is not None else {}),
+                    **({"warm_start_source_steps": config["warm_start_source_steps"]}
+                       if "warm_start_source_steps" in config else {}),
                     "replay": replay.state_dict(), "rng": capture_rng(device),
                     "noise_state": noise.state, "noise_rng": noise.rng.bit_generator.state,
                     "log_offsets": positions, "her_object_start": config["her_object_start"], "her_strategy": her_strategy,
@@ -334,7 +358,14 @@ def train(args):
                                                   "updates": run.updates, "her_strategy": her_strategy,
                                                   **demo_totals(run), "replay": replay_composition(replay)})
             pick_keep = place_keep = 0.0
-            while run.steps < args.steps and not stop.requested:
+            while not stop.requested:
+                if calibration is not None and calibration.due(run.steps):
+                    calibration.advance(run.steps, agent, mc_log, stop)
+                    checkpoint()
+                    if stop.requested:
+                        break
+                if run.steps >= args.steps:
+                    break
                 # The donor must contain every step from reset for all eligible episodes.
                 if real_future:
                     pick_keep, place_keep = stage_keep_probabilities(args, run.episodes + 1)
@@ -395,10 +426,12 @@ def train(args):
                         run.her_transitions += sum(map(len, paths))
                 if len(replay) >= args.batch_size:
                     batch, sampled_her, indices, weights = replay.sample_prioritized(args.batch_size, args.per_beta, device)
-                    run.actor_loss, run.critic_loss, td_errors = agent.update_with_td_errors(batch, weights)
+                    actor_loss, run.critic_loss, td_errors = agent.update_with_td_errors(batch, weights)
+                    if actor_loss is not None:
+                        run.actor_loss = actor_loss
                     replay.update_priorities(indices, td_errors)
-                    if not math.isfinite(run.actor_loss) or not math.isfinite(run.critic_loss):
-                        raise FloatingPointError(f"Nonfinite DDPG loss at step {run.steps}")
+                    if not math.isfinite(run.critic_loss) or (actor_loss is not None and not math.isfinite(actor_loss)):
+                        raise FloatingPointError(f"Nonfinite {algorithm} loss at step {run.steps}")
                     run.her_draws += sampled_her
                     run.total_her_draws += sampled_her
                     drawn_demos = replay.count_demo_draws(indices)
@@ -467,12 +500,12 @@ def train(args):
                 if run.steps % args.checkpoint_every == 0:
                     checkpoint()
                     save_checkpoint(args.out / "checkpoint.pt", agent, run.steps, run.episodes, args.episode_horizon,
-                                    her_strategy)
+                                    her_strategy, algorithm)
             if committed_steps != run.steps:
                 checkpoint()
-            complete = run.steps == args.steps
+            complete = run.steps == args.steps and (calibration is None or not calibration.due(run.steps))
             save_checkpoint(args.out / ("final.pt" if complete else "checkpoint.pt"),
-                            agent, run.steps, run.episodes, args.episode_horizon, her_strategy)
+                            agent, run.steps, run.episodes, args.episode_horizon, her_strategy, algorithm)
             write_json(args.out / "status.json", {"status": "complete" if complete else "interrupted",
                        "steps": run.steps, "episodes": run.episodes, "updates": run.updates, "natural_totals": run.natural,
                        "aligned_totals": run.aligned, "total_grasp_events": run.grasp_events,
@@ -493,8 +526,8 @@ def train(args):
         raise
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, *, algorithm="DDPG"):
+    parser = argparse.ArgumentParser(description=f"Train Panda {algorithm} with physical pick demonstrations and HER.")
     parser.add_argument("--reward", choices=("sparse", "dense"))
     add_aligned_start_args(parser)
     parser.add_argument("--pick-demo-probability", type=float,
@@ -560,7 +593,12 @@ def main(argv=None):
         parser.add_argument("--weight-" + field.name.replace("_", "-"), type=float)
     parser.set_defaults(**DEFAULTS, release_penalty_mode=DEFAULT_RELEASE_PENALTY_MODE)
     argv = sys.argv[1:] if argv is None else argv
-    args = parse_run_args(parser, argv or ["--render"], "DDPG")
+    if algorithm == "TD3":
+        from ddpg_goal_relabel.train_td3 import add_arguments, validate_arguments
+        add_arguments(parser)
+    args = parse_run_args(parser, argv or ["--render"], algorithm)
+    if algorithm == "TD3":
+        validate_arguments(parser, args, argv)
     if not 0 <= args.pick_demo_probability <= 1 or args.pick_demo_max_grasps < 0:
         parser.error("Use --pick-demo-probability in [0, 1] and a nonnegative --pick-demo-max-grasps.")
     if (not 0 <= args.aligned_start_probability <= 1 or not 0 <= args.aligned_hold_closed_probability <= 1
@@ -594,14 +632,14 @@ def main(argv=None):
     if args.out is None:
         runs_dir = HERE / "runs"
         runs_dir.mkdir(exist_ok=True)
-        args.out = Path(mkdtemp(prefix=f"ddpg_{args.reward}_s{args.seed}_", dir=runs_dir))
+        args.out = Path(mkdtemp(prefix=f"{algorithm.lower()}_{args.reward}_s{args.seed}_", dir=runs_dir))
     elif not args.resume:
         args.out = args.out.resolve()
         if args.out.exists() and not args.out.is_dir():
             parser.error("--out must name a directory.")
         args.out.mkdir(parents=True, exist_ok=True)
     with run_lock(args.out, fresh=not args.resume):
-        train(args)
+        train(args, algorithm=algorithm)
 
 
 if __name__ == "__main__":

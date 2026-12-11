@@ -52,8 +52,8 @@ class Actor(nn.Module):
 
 def load_actor(path, device="cpu"):
     checkpoint = torch.load(path, map_location=device, weights_only=True)
-    if checkpoint.get("algorithm") != "DDPG":
-        raise ValueError(f"Expected a DDPG checkpoint in {path}")
+    if checkpoint.get("algorithm") not in {"DDPG", "TD3"}:
+        raise ValueError(f"Expected a DDPG or TD3 policy checkpoint in {path}")
     actor = Actor(head_geometry=checkpoint.get("head_geometry", "none")).to(device)
     actor.load_state_dict(checkpoint["actor"])
     return actor.eval()
