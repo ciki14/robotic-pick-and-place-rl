@@ -15,8 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ddpg_goal_relabel.agent import load_actor
 from ddpg_goal_relabel.mc_calibration import collect_mc_batch
-from ddpg_goal_relabel.train import main as train_ddpg
-from ddpg_goal_relabel.train_td3 import main as train_td3
+from ddpg_goal_relabel.td3_agent import TD3
+from ddpg_goal_relabel.train_td3 import DEFAULTS, main as train_td3
 from goal_relabel_trial.training_resume import load_resume, save_resume
 
 
@@ -78,36 +78,43 @@ class TD3TrainingTests(unittest.TestCase):
             self.assertEqual(load_resume(path, "TD3")["mc"]["updates"], 2)
             self.assertEqual(len((path / "mc_metrics.jsonl").read_text().splitlines()), 1)
 
-    def test_ddpg_import_preserves_transitions_and_discards_old_q_priorities(self):
-        options = [*self.base, "--batch-size", "16"]
+    def test_fresh_run_has_new_networks_empty_replay_and_zero_counters(self):
         with tempfile.TemporaryDirectory() as tmp:
-            source, result = Path(tmp) / "ddpg", Path(tmp) / "td3"
-            train_ddpg([*options, "--out", str(source), "--steps", "4"])
-            saved = load_resume(source, "DDPG")
-            saved["replay"]["priorities"][:] = 1e5
-            saved["replay"]["max_priority"] = 1e5
-            saved["agent"]["critic"]["fc4.bias"].fill_(1e5)
-            save_resume(source, "DDPG", saved)
-            previous = (source / "training_state.pt").read_bytes()
+            stop_before_first_action = nullcontext(SimpleNamespace(requested=True))
+            with patch("ddpg_goal_relabel.train.interrupted", return_value=stop_before_first_action):
+                train_td3([*self.base, "--batch-size", "16", "--out", tmp, "--steps", "1"])
+            snapshot = load_resume(Path(tmp), "TD3")
+            self.assertEqual(snapshot["steps"], 0)
+            for name in ("steps", "episodes", "updates", "pick_demo_steps", "her_transitions"):
+                self.assertEqual(snapshot["progress"][name], 0)
+            self.assertEqual(snapshot["agent"]["td_updates"], 0)
+            self.assertEqual(snapshot["mc"]["updates"], 0)
+            self.assertEqual(snapshot["mc"]["rounds"], 0)
+            self.assertIsNone(snapshot["mc"]["pending"])
+            self.assertEqual(len(snapshot["replay"]["active"]), 0)
+            self.assertEqual(len(snapshot["replay"]["priorities"]), 0)
+            self.assertTrue(all(len(column) == 0 for column in snapshot["replay"]["columns"]))
 
-            train_td3([*options, "--no-mc", "--warm-start-ddpg", str(source),
-                       "--out", str(result), "--steps", "1"])
-            new = load_resume(result, "TD3")
-            self.assertEqual((source / "training_state.pt").read_bytes(), previous)
-            self.assertEqual(new["steps"], 1)
-            self.assertEqual(new["replay"]["max_priority"], 1.0)
-            np.testing.assert_array_equal(new["replay"]["priorities"], np.ones(5))
-            for a, b in zip(saved["replay"]["columns"], new["replay"]["columns"]):
-                np.testing.assert_array_equal(a, b[:4])
-            for key, tensor in saved["agent"]["actor"].items():
-                torch.testing.assert_close(tensor, new["agent"]["actor"][key], atol=0, rtol=0)
-                torch.testing.assert_close(tensor, new["agent"]["target_actor"][key], atol=0, rtol=0)
-            for key in ("critic", "critic2"):
-                self.assertTrue(any(not torch.equal(value, saved["agent"]["critic"][name])
-                                    for name, value in new["agent"][key].items()))
-            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
-                train_td3(["--resume", str(source), "--steps", "5"])
-            self.assertEqual((source / "training_state.pt").read_bytes(), previous)
+            with torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(14)
+                expected = TD3("cpu", DEFAULTS["actor_lr"], DEFAULTS["critic_lr"], DEFAULTS["gamma"],
+                               DEFAULTS["tau"], head_geometry=DEFAULTS["head_geometry"])
+            for name in TD3.NETWORKS:
+                torch.testing.assert_close(snapshot["agent"][name], getattr(expected, name).state_dict(), rtol=0, atol=0)
+            for name in TD3.OPTIMIZERS:
+                self.assertEqual(snapshot["agent"][name]["state"], {})
+
+    def test_td3_resume_rejects_ddpg_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "config.json").write_text(json.dumps({"algorithm": "DDPG"}), encoding="utf-8")
+            save_resume(path, "DDPG", {"steps": 4})
+            previous = (path / "training_state.pt").read_bytes()
+            message = StringIO()
+            with redirect_stderr(message), self.assertRaises(SystemExit):
+                train_td3(["--resume", tmp])
+            self.assertIn("incompatible with TD3", message.getvalue())
+            self.assertEqual((path / "training_state.pt").read_bytes(), previous)
 
 
 if __name__ == "__main__":

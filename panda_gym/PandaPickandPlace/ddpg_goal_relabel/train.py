@@ -230,7 +230,7 @@ def train(args, *, algorithm="DDPG"):
                           protect_demo=args.protect_demo_buffer)
     noise = OUNoise(noise_seed, sigma=args.noise_sigma, theta=args.noise_theta)
     if algorithm == "TD3":
-        from ddpg_goal_relabel.train_td3 import Calibration, import_ddpg
+        from ddpg_goal_relabel.train_td3 import Calibration
         from ddpg_goal_relabel.td3_agent import TD3
         agent = TD3(device, args.actor_lr, args.critic_lr, args.gamma, args.tau, head_geometry=args.head_geometry,
                     policy_delay=args.policy_delay, target_noise=args.target_noise, noise_clip=args.noise_clip)
@@ -281,8 +281,6 @@ def train(args, *, algorithm="DDPG"):
         raise ValueError(f"--max-steps must be at least the {run.steps} steps already saved.")
     if saved is not None:
         # Older runs recorded only natural starts and episode-level grasp statistics.
-        if "warm_start_source_steps" in saved:
-            config["warm_start_source_steps"] = saved["warm_start_source_steps"]
         run.natural.setdefault("episodes", run.episodes)
         if "aligned_policy" not in saved["progress"]:
             run.aligned_policy = run.aligned.copy()  # Historical demos all used natural starts.
@@ -297,8 +295,6 @@ def train(args, *, algorithm="DDPG"):
         noise.state[:] = saved["noise_state"]
         noise.rng.bit_generator.state = saved["noise_rng"]
     else:
-        if algorithm == "TD3" and args.warm_start_ddpg:
-            config["warm_start_source_steps"] = import_ddpg(args, agent, replay)
         save_checkpoint(args.out / "initial.pt", agent, 0, 0, args.episode_horizon, her_strategy, algorithm)
     print(f"{algorithm} on {torch.cuda.get_device_name(device)} ({device}), {run.steps}/{args.steps} steps in {args.out}",
           flush=True)
@@ -344,8 +340,6 @@ def train(args, *, algorithm="DDPG"):
                     "agent": (agent.state_dict() if algorithm == "TD3" else
                               {name: getattr(agent, name).state_dict() for name in TRAINING_COMPONENTS}),
                     **({"mc": calibration.state} if calibration is not None else {}),
-                    **({"warm_start_source_steps": config["warm_start_source_steps"]}
-                       if "warm_start_source_steps" in config else {}),
                     "replay": replay.state_dict(), "rng": capture_rng(device),
                     "noise_state": noise.state, "noise_rng": noise.rng.bit_generator.state,
                     "log_offsets": positions, "her_object_start": config["her_object_start"], "her_strategy": her_strategy,
@@ -598,7 +592,7 @@ def main(argv=None, *, algorithm="DDPG"):
         add_arguments(parser)
     args = parse_run_args(parser, argv or ["--render"], algorithm)
     if algorithm == "TD3":
-        validate_arguments(parser, args, argv)
+        validate_arguments(parser, args)
     if not 0 <= args.pick_demo_probability <= 1 or args.pick_demo_max_grasps < 0:
         parser.error("Use --pick-demo-probability in [0, 1] and a nonnegative --pick-demo-max-grasps.")
     if (not 0 <= args.aligned_start_probability <= 1 or not 0 <= args.aligned_hold_closed_probability <= 1

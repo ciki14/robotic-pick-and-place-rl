@@ -14,7 +14,6 @@ if str(HERE.parent) not in sys.path:
     sys.path.insert(0, str(HERE.parent))
 
 from ddpg_goal_relabel import train as collector
-from goal_relabel_trial.training_resume import load_resume
 
 
 TD3_DEFAULTS = {
@@ -22,13 +21,11 @@ TD3_DEFAULTS = {
     "mc": True, "mc_weight": 1.0, "mc_warmup_updates": 100,
     "mc_refresh_every": 10000, "mc_refresh_updates": 20,
     "mc_train_episodes": 8, "mc_eval_episodes": 8, "mc_state_steps": [0, 25, 60],
-    "warm_start_ddpg": None,
 }
 DEFAULTS = {**collector.DEFAULTS, **TD3_DEFAULTS}
 
 
 def add_arguments(parser):
-    parser.add_argument("--warm-start-ddpg", help="Start a new TD3 run using a DDPG run's actor and replay.")
     parser.add_argument("--policy-delay", type=int, help="TD critic updates per actor and target update.")
     parser.add_argument("--target-noise", type=float, help="Target smoothing deviation in legal action half-ranges.")
     parser.add_argument("--noise-clip", type=float, help="Target smoothing clip in legal action half-ranges.")
@@ -43,16 +40,7 @@ def add_arguments(parser):
     parser.set_defaults(**TD3_DEFAULTS)
 
 
-def validate_arguments(parser, args, argv):
-    if args.resume and any(word.split("=")[0] == "--warm-start-ddpg" for word in argv):
-        parser.error("--warm-start-ddpg initializes a fresh run and cannot be combined with --resume.")
-    if args.warm_start_ddpg and not args.resume:
-        source = Path(args.warm_start_ddpg).resolve()
-        if not (source / "training_state.pt").is_file() or not (source / "config.json").is_file():
-            parser.error("--warm-start-ddpg needs a DDPG run directory with training_state.pt and config.json.")
-        if args.out and source == Path(args.out).resolve():
-            parser.error("--out must be a separate new TD3 output directory.")
-        args.warm_start_ddpg = str(source)
+def validate_arguments(parser, args):
     if args.policy_delay < 1:
         parser.error("--policy-delay must be a positive integer.")
     if any(not math.isfinite(x) or x < 0 for x in (args.target_noise, args.noise_clip, args.mc_weight)):
@@ -63,38 +51,6 @@ def validate_arguments(parser, args, argv):
         parser.error("MC needs a positive training seed count and nonnegative branch steps.")
     if args.mc and min(args.mc_state_steps) >= args.episode_horizon:
         parser.error("At least one MC branch step must be below --episode-horizon.")
-
-
-def import_ddpg(args, agent, replay):
-    """Import compatible physical experience into a fresh experiment with uniform initial PER priorities."""
-    source = Path(args.warm_start_ddpg)
-    config = json.loads((source / "config.json").read_text(encoding="utf-8"))
-    if config.get("algorithm") != "DDPG":
-        raise ValueError(f"{source} is not a DDPG run.")
-    required = {"head_geometry": args.head_geometry, "reward": args.reward,
-                "episode_horizon": args.episode_horizon, "release_penalty_mode": args.release_penalty_mode,
-                "weights": asdict(args.weights), "observation_layout": collector.INPUT_LAYOUT,
-                "state_dim": collector.STATE_DIM, "buffer_size": args.buffer_size}
-    for key, value in required.items():
-        if config.get(key) != value:
-            raise ValueError(f"DDPG replay {key} {config.get(key)!r} does not match TD3 {value!r}.")
-    saved = load_resume(source, "DDPG")
-    state = saved["replay"]
-    count = len(state["active"])
-    her = count - len(state["real_fifo"])
-    if her > args.max_her_fraction * count + 1e-8:
-        raise ValueError("Imported replay exceeds the configured maximum HER fraction.")
-    agent.actor.load_state_dict(saved["agent"]["actor"])
-    agent.target_actor.load_state_dict(agent.actor.state_dict())
-    state["priorities"] = np.ones(count, dtype=np.float64)
-    state["max_priority"] = 1.0
-    state["rng"] = replay.rng.bit_generator.state
-    for name in ("her_paths_evicted", "real_grasp_evictions", "her_paths_rejected_by_cap",
-                 "demo_evictions", "demo_replaced_by_real_grasp", "demo_replaced_by_her",
-                 "real_rejected_by_protection", "demo_rejected_by_protection"):
-        state[name] = 0
-    replay.load_state_dict(state)
-    return int(saved["steps"])
 
 
 class Calibration:
