@@ -12,9 +12,15 @@ from goal_relabel_trial.relative_geometry import HEAD_GEOMETRY_DIMS
 from goal_relabel_trial.train import ACTION_DIM, ARM_INIT_GAIN, HIDDEN_SIZES, NEUTRAL_MARGIN, STATE_DIM, SpatialInputs
 
 
+OUTPUT_ACTIVATIONS = ("tanh", "softsign")
+
+
 class Actor(nn.Module):
-    def __init__(self, head_geometry="none"):
+    def __init__(self, head_geometry="none", output_activation="tanh"):
         super().__init__()
+        if output_activation not in OUTPUT_ACTIVATIONS:
+            raise ValueError(f"Unknown actor output activation {output_activation!r}. Expected one of {OUTPUT_ACTIVATIONS}.")
+        self.output_activation = output_activation
         self.head_geometry = head_geometry
         self.encoded_dim = STATE_DIM + HEAD_GEOMETRY_DIMS[head_geometry]
         first, second, third = HIDDEN_SIZES
@@ -40,7 +46,8 @@ class Actor(nn.Module):
         x = F.leaky_relu(self.norm3(self.fc3(x)))
         if self.head_geometry != "none":
             x = torch.cat((x, state[..., STATE_DIM:]), dim=-1)
-        command = torch.tanh(self.fc4(x))
+        logits = self.fc4(x)
+        command = torch.tanh(logits) if self.output_activation == "tanh" else F.softsign(logits)
         low, high = action_bounds(state)
         span = high - low
         neutral = torch.zeros_like(low).clamp(low + NEUTRAL_MARGIN * span, high - NEUTRAL_MARGIN * span)
@@ -54,7 +61,8 @@ def load_actor(path, device="cpu"):
     checkpoint = torch.load(path, map_location=device, weights_only=True)
     if checkpoint.get("algorithm") not in {"DDPG", "TD3"}:
         raise ValueError(f"Expected a DDPG or TD3 policy checkpoint in {path}")
-    actor = Actor(head_geometry=checkpoint.get("head_geometry", "none")).to(device)
+    actor = Actor(head_geometry=checkpoint.get("head_geometry", "none"),
+                  output_activation=checkpoint.get("output_activation", "tanh")).to(device)
     actor.load_state_dict(checkpoint["actor"])
     return actor.eval()
 
@@ -101,11 +109,11 @@ class OUNoise:
 
 
 class DDPG:
-    def __init__(self, device, actor_lr, critic_lr, gamma, tau, *, head_geometry="none"):
+    def __init__(self, device, actor_lr, critic_lr, gamma, tau, *, head_geometry="none", output_activation="tanh"):
         self.device = torch.device(device)
         self.gamma = gamma
         self.tau = tau
-        self.actor = Actor(head_geometry=head_geometry).to(self.device)
+        self.actor = Actor(head_geometry=head_geometry, output_activation=output_activation).to(self.device)
         self.critic = Critic().to(self.device)
         self.target_actor = deepcopy(self.actor).eval().requires_grad_(False)
         self.target_critic = deepcopy(self.critic).eval().requires_grad_(False)

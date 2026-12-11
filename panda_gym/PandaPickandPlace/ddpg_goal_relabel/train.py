@@ -144,6 +144,8 @@ def save_checkpoint(path, agent, steps, episodes, episode_horizon, her_strategy,
         "algorithm": algorithm, "state_dim": STATE_DIM, "observation_layout": INPUT_LAYOUT,
         "hidden_sizes": HIDDEN_SIZES, "head_geometry": agent.actor.head_geometry, "steps": steps, "episodes": episodes,
         "episode_horizon": episode_horizon, "her_strategy": her_strategy,
+        **({"output_activation": agent.actor.output_activation}
+           if algorithm == "TD3" or agent.actor.output_activation != "tanh" else {}),
         **{name: getattr(agent, name).state_dict() for name in networks},
     }, tmp)
     tmp.replace(path)
@@ -233,12 +235,15 @@ def train(args, *, algorithm="DDPG"):
         from ddpg_goal_relabel.train_td3 import Calibration
         from ddpg_goal_relabel.td3_agent import TD3
         agent = TD3(device, args.actor_lr, args.critic_lr, args.gamma, args.tau, head_geometry=args.head_geometry,
-                    policy_delay=args.policy_delay, target_noise=args.target_noise, noise_clip=args.noise_clip)
+                    policy_delay=args.policy_delay, target_noise=args.target_noise, noise_clip=args.noise_clip,
+                    output_activation=args.output_activation)
     else:
         agent = DDPG(device, args.actor_lr, args.critic_lr, args.gamma, args.tau, head_geometry=args.head_geometry)
     args.weights = RewardWeights(**{f.name: getattr(args, "weight_" + f.name) for f in fields(RewardWeights)})
     env_id = "PandaPickAndPlaceDense-v3" if args.reward == "dense" else "PandaPickAndPlace-v3"
     saved = load_resume(args.out, algorithm) if args.resume else None
+    if algorithm == "TD3" and saved is not None and saved.get("output_activation", "tanh") != args.output_activation:
+        raise ValueError("The TD3 training checkpoint and run configuration specify different actor output activations.")
     calibration = Calibration(args, env_id, saved) if algorithm == "TD3" and args.mc else None
     her_strategy = saved.get("her_strategy", "legacy") if saved is not None else ALIGNED_RLFD_STRATEGY
     if her_strategy not in ("legacy", PICK_HER_STRATEGY, RLFD_STRATEGY, ALIGNED_RLFD_STRATEGY):
@@ -298,6 +303,8 @@ def train(args, *, algorithm="DDPG"):
         save_checkpoint(args.out / "initial.pt", agent, 0, 0, args.episode_horizon, her_strategy, algorithm)
     print(f"{algorithm} on {torch.cuda.get_device_name(device)} ({device}), {run.steps}/{args.steps} steps in {args.out}",
           flush=True)
+    if algorithm == "TD3":
+        print(f"TD3 actor output_activation={agent.actor.output_activation}", flush=True)
     if use_demos:
         eligibility = "per verified aligned reset" if her_strategy == ALIGNED_RLFD_STRATEGY else "per real episode"
         print(f"Physical RLfD pick attempts with probability {args.pick_demo_probability:g} {eligibility}, "
@@ -339,6 +346,7 @@ def train(args, *, algorithm="DDPG"):
                     "steps": run.steps, "progress": asdict(run), "scene": scene_state(scene),
                     "agent": (agent.state_dict() if algorithm == "TD3" else
                               {name: getattr(agent, name).state_dict() for name in TRAINING_COMPONENTS}),
+                    **({"output_activation": args.output_activation} if algorithm == "TD3" else {}),
                     **({"mc": calibration.state} if calibration is not None else {}),
                     "replay": replay.state_dict(), "rng": capture_rng(device),
                     "noise_state": noise.state, "noise_rng": noise.rng.bit_generator.state,

@@ -14,10 +14,11 @@ if str(HERE.parent) not in sys.path:
     sys.path.insert(0, str(HERE.parent))
 
 from ddpg_goal_relabel import train as collector
+from ddpg_goal_relabel.agent import OUTPUT_ACTIVATIONS
 
 
 TD3_DEFAULTS = {
-    "policy_delay": 2, "target_noise": 0.2, "noise_clip": 0.5,
+    "output_activation": "softsign", "policy_delay": 2, "target_noise": 0.2, "noise_clip": 0.5,
     "mc": True, "mc_weight": 1.0, "mc_warmup_updates": 100,
     "mc_refresh_every": 10000, "mc_refresh_updates": 20,
     "mc_train_episodes": 8, "mc_eval_episodes": 8, "mc_state_steps": [0, 25, 60],
@@ -26,6 +27,8 @@ DEFAULTS = {**collector.DEFAULTS, **TD3_DEFAULTS}
 
 
 def add_arguments(parser):
+    parser.add_argument("--output-activation", choices=OUTPUT_ACTIVATIONS,
+                        help="Actor output activation before mapping to the legal action range.")
     parser.add_argument("--policy-delay", type=int, help="TD critic updates per actor and target update.")
     parser.add_argument("--target-noise", type=float, help="Target smoothing deviation in legal action half-ranges.")
     parser.add_argument("--noise-clip", type=float, help="Target smoothing clip in legal action half-ranges.")
