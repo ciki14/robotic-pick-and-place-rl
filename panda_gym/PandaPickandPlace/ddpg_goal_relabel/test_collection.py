@@ -48,11 +48,22 @@ class CollectionTests(unittest.TestCase):
                 self.assertEqual(row["natural_totals"]["collision_episodes"], number)
                 self.assertEqual(row["natural_totals"]["collision_steps"], 3 * number)
                 self.assertEqual(row["aligned_policy_totals"]["collision_episodes"], 0)
-                self.assertIn(format_episode(row, 10), output.getvalue())
-            self.assertIn("自然 0/2/0/2", output.getvalue())
-            self.assertIn("碰撞 3步(扣4.50分)", output.getvalue())
-            self.assertIn("强制闭爪 未触发", output.getvalue())
-            self.assertIn("future HER 本回合关闭", output.getvalue())
+                self.assertFalse(row["hold_closed_selected"])
+                self.assertEqual(row["episode_her_future_place_generated"], 0)
+            lines = output.getvalue().splitlines()
+            self.assertEqual(lines[1:], [format_episode(row, 10) for row in rows])
+            self.assertIn("自然超时", lines[-1])
+            self.assertIn("自然 0.0%/0.0% 辅助 --", lines[-1])
+
+    def test_single_line_rates_use_each_policy_group_as_denominator(self):
+        row = dict(steps=123456, episode=2000, events={"placed": True}, timeout=False,
+                   start_kind="natural", pick_demo_selected=False, noise_sigma=.03,
+                   natural_totals=dict(grasped=75, placed=25, episodes=100),
+                   aligned_policy_totals=dict(grasped=8, placed=5, episodes=10))
+        self.assertEqual(format_episode(row, 1638400),
+                         "[123456/1638400] E2000 自然成功 | 累计抓/放 自然 75.0%/25.0% 辅助 80.0%/50.0% | σ0.030")
+        row.update(pick_demo_selected=True, start_kind="assisted", handoff_step=None, events={"placed": False})
+        self.assertIn("示范未交接", format_episode(row, 1638400))
 
     def test_hold_selection_is_per_aligned_episode_and_separate_from_real_grasp(self):
         scene = SimpleNamespace(seed=42, start_kind="aligned")
@@ -188,10 +199,11 @@ class CollectionTests(unittest.TestCase):
             self.assertTrue(row["forced_hold_executed"])
             self.assertEqual(row["forced_hold_steps"], horizon - handoff - 1)
             label = format_episode(row, horizon)
-            self.assertIn(f"RLfD {handoff}步 -> aligned", label)
-            self.assertIn(f"强制闭爪 已执行 {row['forced_hold_steps']}步", label)
-            self.assertIn("future HER 本回合生成 1条 入池 1条", label)
-            self.assertIn("已选中但未执行", format_episode({**row, "forced_hold_steps": 0}, horizon))
+            self.assertEqual(len(label.splitlines()), 1)
+            self.assertIn("辅助超时", label)
+            self.assertEqual(row["handoff_step"], handoff)
+            self.assertEqual(row["episode_her_future_place_generated"], 1)
+            self.assertEqual(row["episode_her_future_place_trajectories"], 1)
             self.assertEqual(report["source_steps"], horizon)
             self.assertTrue(report["source_hold_closed_selected"])
             self.assertEqual((report["pick_keep_probability"], report["place_keep_probability"]), (0., 1.))
@@ -237,7 +249,7 @@ class CollectionTests(unittest.TestCase):
             fresh.assert_not_called()
             last = json.loads((path / "progress.jsonl").read_text().splitlines()[-1])
             self.assertEqual(last["report_counts_from_step"], 1)
-            self.assertIn("碰撞从第2步统计", format_episode(last, 10))
+            self.assertIn("自然超时", format_episode(last, 10))
             config = json.loads((path / "config.json").read_text())
             self.assertEqual(config["her_strategy"], "legacy")
             self.assertEqual(config["aligned_hold_closed_probability"], 0.)
