@@ -1,7 +1,9 @@
+import io
 import json
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,12 +14,46 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ddpg_goal_relabel.agent import DDPG
+from ddpg_goal_relabel.reporting import format_episode
 from ddpg_goal_relabel.train import collection_action, main, select_hold_closed, update_assistance
 from goal_relabel_trial.action_bounds import action_bounds
+from goal_relabel_trial.contact_environment import ContactTask
 from goal_relabel_trial.training_resume import load_resume, save_resume
 
 
 class CollectionTests(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "DDPG collector integration requires CUDA")
+    def test_collision_steps_cost_and_affected_episodes_survive_mid_episode_resume(self):
+        original_step = ContactTask.step
+
+        def colliding_step(env, command):
+            obs, reward, terminated, truncated, info = original_step(env, command)
+            # Use a fixed contact signal without changing the saved physical trajectory.
+            if env.episode_steps <= 3:
+                info.update(collision=True, pick_collision=True, pick_collision_cost=env.weights.pick_collision)
+                reward -= env.weights.pick_collision + env.weights.collision
+            return obs, reward, terminated, truncated, info
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ContactTask, "step", colliding_step):
+            main(["--out", tmp, "--steps", "2", "--episode-horizon", "5", "--no-synthetic",
+                  "--aligned-start-probability", "0", "--weight-pick-collision", "1",
+                  "--weight-collision", ".5", "--batch-size", "16", "--buffer-size", "32"])
+            output = io.StringIO()
+            with redirect_stdout(output):
+                main(["--resume", tmp, "--steps", "10"])
+            rows = [json.loads(line) for line in (Path(tmp) / "progress.jsonl").read_text().splitlines()]
+            self.assertEqual(len(rows), 2)
+            for number, row in enumerate(rows, 1):
+                self.assertEqual((row["collision_steps"], row["collision_cost"]), (3, 4.5))
+                self.assertEqual(row["natural_totals"]["collision_episodes"], number)
+                self.assertEqual(row["natural_totals"]["collision_steps"], 3 * number)
+                self.assertEqual(row["aligned_policy_totals"]["collision_episodes"], 0)
+                self.assertIn(format_episode(row, 10), output.getvalue())
+            self.assertIn("自然 0/2/0/2", output.getvalue())
+            self.assertIn("碰撞 3步(扣4.50分)", output.getvalue())
+            self.assertIn("强制闭爪 未触发", output.getvalue())
+            self.assertIn("future HER 本回合关闭", output.getvalue())
+
     def test_hold_selection_is_per_aligned_episode_and_separate_from_real_grasp(self):
         scene = SimpleNamespace(seed=42, start_kind="aligned")
         for seed in range(50):
@@ -148,6 +184,14 @@ class CollectionTests(unittest.TestCase):
                              json.loads((restored / "status.json").read_text()))
             main(["--resume", str(restored), "--steps", str(horizon)])
             report = json.loads((restored / "her_episodes.jsonl").read_text())
+            row = json.loads((restored / "progress.jsonl").read_text())
+            self.assertTrue(row["forced_hold_executed"])
+            self.assertEqual(row["forced_hold_steps"], horizon - handoff - 1)
+            label = format_episode(row, horizon)
+            self.assertIn(f"RLfD {handoff}步 -> aligned", label)
+            self.assertIn(f"强制闭爪 已执行 {row['forced_hold_steps']}步", label)
+            self.assertIn("future HER 本回合生成 1条 入池 1条", label)
+            self.assertIn("已选中但未执行", format_episode({**row, "forced_hold_steps": 0}, horizon))
             self.assertEqual(report["source_steps"], horizon)
             self.assertTrue(report["source_hold_closed_selected"])
             self.assertEqual((report["pick_keep_probability"], report["place_keep_probability"]), (0., 1.))
@@ -180,6 +224,10 @@ class CollectionTests(unittest.TestCase):
             (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
             checkpoint = load_resume(path, "DDPG")
             del checkpoint["her_strategy"]
+            del checkpoint["progress"]["report_counts_from_step"]
+            for group in ("natural", "aligned", "aligned_policy", "demo"):
+                del checkpoint["progress"][group]["collision_episodes"]
+                del checkpoint["progress"][group]["collision_steps"]
             save_resume(path, "DDPG", checkpoint)
             with patch("goal_relabel_trial.train.generate", return_value=[]) as legacy, \
                     patch("ddpg_goal_relabel.train.finish_ddpg_hindsight") as fresh:
@@ -187,6 +235,9 @@ class CollectionTests(unittest.TestCase):
                 main(["--resume", tmp, "--steps", "10"])
             self.assertEqual(legacy.call_count, 2)
             fresh.assert_not_called()
+            last = json.loads((path / "progress.jsonl").read_text().splitlines()[-1])
+            self.assertEqual(last["report_counts_from_step"], 1)
+            self.assertIn("碰撞从第2步统计", format_episode(last, 10))
             config = json.loads((path / "config.json").read_text())
             self.assertEqual(config["her_strategy"], "legacy")
             self.assertEqual(config["aligned_hold_closed_probability"], 0.)
