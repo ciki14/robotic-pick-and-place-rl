@@ -40,14 +40,12 @@ def _with_goal(frame, goal):
             for key, value in frame.items() if not key.startswith("_")}
 
 
-def _relabel_carry(carry, goal, reward_type, weights):
+def _relabel_carry(carry, goal, first_hit, reward_type, weights):
+    hit_step, hit_time, hit_frame = first_hit
     path = []
     for step, before, action, after in carry:
-        hit = next(((elapsed, frame) for elapsed, frame, eligible in after["_carry_substeps"]
-                    if eligible and frame["holding"][0]
-                    and np.linalg.norm(frame["achieved_goal"] - goal) < GOAL_RADIUS), None)
-        placed = hit is not None
-        elapsed, final = hit if placed else (after["_step_duration"], after)
+        placed = step == hit_step
+        elapsed, final = (hit_time, hit_frame) if placed else (after["_step_duration"], after)
         distance = np.linalg.norm(final["achieved_goal"] - goal) if reward_type == "dense" else None
         reward = reward_for_step(action, elapsed, placed=placed, distance=distance, weights=weights)
         path.append(SyntheticTransition(
@@ -59,8 +57,34 @@ def _relabel_carry(carry, goal, reward_type, weights):
     raise ValueError("A future achieved goal must have a supported hit in its source carry.")
 
 
+def _ends_at_release(episode, carry, start_step):
+    step, _, _, last = carry[-1]
+    next_index = step - start_step
+    if next_index >= len(episode) or last.get("_terminated") or last.get("_truncated"):
+        return False
+    before, _, after = episode[next_index]
+    return bool(before["holding"][0] and (
+        after.get("_drop_event") or not after["holding"][0]
+        or any(not frame["holding"][0] for _, frame, _ in after.get("_carry_substeps", ()))))
+
+
+def _ordered_goals(candidates, preferred, rng, max_goals, measured_place_goal):
+    if preferred is not None:
+        step, elapsed, frame = preferred
+        box = frame["achieved_goal"]
+        if candidates.pop(tuple(box), None) is not None:
+            yield step, elapsed, box
+    if candidates:
+        distinct = list(candidates.values())
+        # A near-start first hit may disqualify a candidate. Keep drawing until
+        # the quota is filled or every distinct candidate has been tried.
+        count = len(distinct) if measured_place_goal else min(max_goals, len(distinct))
+        for index in rng.choice(len(distinct), size=count, replace=False):
+            yield distinct[index]
+
+
 def future_place_paths(episode, rng, *, reward_type="sparse", weights=DEFAULT_WEIGHTS, start_step=0,
-                       max_goals=1):
+                       max_goals=1, measured_place_goal=True):
     """Relabel distinct achieved goals per uninterrupted carry up to their first loaded hit."""
     if max_goals == 0:
         return
@@ -69,20 +93,40 @@ def future_place_paths(episode, rng, *, reward_type="sparse", weights=DEFAULT_WE
         start = initial["achieved_goal"]
         z_min = float(initial["object_size"][2]) / 2
         candidates = {}
+        supported = []
         for step, _, _, after in carry:
             for elapsed, frame, eligible in after["_carry_substeps"]:
+                if not (eligible and frame["holding"][0]):
+                    continue
+                supported.append((step, elapsed, frame))
                 box = frame["achieved_goal"]
-                if (eligible and frame["holding"][0] and np.all(np.abs(box[:2]) <= SPAWN_HALF_SIDE)
+                if (np.all(np.abs(box[:2]) <= SPAWN_HALF_SIDE)
                         and z_min <= box[2] <= z_min + GOAL_HEIGHT_RANGE
                         and np.linalg.norm(box - start) > GOAL_RADIUS
                         and not np.array_equal(box, initial["desired_goal"])):
                     candidates.setdefault(tuple(box), (step, elapsed, box))
         if not candidates:
             continue
-        distinct = list(candidates.values())
-        for index in rng.choice(len(distinct), size=min(max_goals, len(distinct)), replace=False):
-            step, elapsed, goal = distinct[index]
-            yield _relabel_carry(carry, goal, reward_type, weights), grasp_step, step, elapsed
+        preferred = None
+        if measured_place_goal:
+            positions = np.stack([frame["achieved_goal"] for _, _, frame in supported])
+            if _ends_at_release(episode, carry, start_step):
+                preferred = supported[-1]
+        admitted = 0
+        for step, elapsed, goal in _ordered_goals(candidates, preferred, rng, max_goals, measured_place_goal):
+            if measured_place_goal:
+                # Check the first supported arrival, even when a later sample at
+                # the same goal would show a larger transport distance.
+                hit = supported[np.flatnonzero(np.linalg.norm(positions - goal, axis=1) < GOAL_RADIUS)[0]]
+                if np.linalg.norm(hit[2]["achieved_goal"] - start) < GOAL_RADIUS:
+                    continue
+            else:
+                hit = next(item for item in supported if np.linalg.norm(item[2]["achieved_goal"] - goal) < GOAL_RADIUS)
+            path = _relabel_carry(carry, goal, hit, reward_type, weights)
+            yield path, grasp_step, step, elapsed
+            admitted += 1
+            if admitted >= max_goals:
+                break
 
 
 def _future_stage_steps(path):
@@ -117,7 +161,8 @@ def pick_jitter_stats(checked=0, rejected=0):
             "her_pick_jitter_rejection_rate": rejected / checked if checked else None}
 
 
-def finish_ddpg_hindsight(scene, completed, args, counts, log, *, episode_number, pick_keep, place_keep, replay):
+def finish_ddpg_hindsight(scene, completed, args, counts, log, *, episode_number, pick_keep, place_keep, replay,
+                          measured_place_goal=True):
     """Apply the DDPG generation cutoff and quota to each complete pick or real-carry path."""
     demo_selected = getattr(scene, "pick_demo_selected", getattr(scene, "start_kind", None) == "demo")
     if not (pick_keep or place_keep):
@@ -174,7 +219,8 @@ def finish_ddpg_hindsight(scene, completed, args, counts, log, *, episode_number
     has_output = bool(selected or skipped or over_quota)
     future_paths = (future_place_paths(scene.episode, np.random.default_rng(future_seed), reward_type=args.reward,
                                       weights=args.weights, start_step=scene.episode_start_step,
-                                      max_goals=args.her_future_goals_per_carry) if place_keep else ())
+                                      max_goals=args.her_future_goals_per_carry,
+                                      measured_place_goal=measured_place_goal) if place_keep else ())
     for path, grasp_step, goal_step, goal_time in future_paths:
         stages = _future_stage_steps(path)
         cap_rejections = replay.her_paths_rejected_by_cap
@@ -219,6 +265,8 @@ def finish_ddpg_hindsight(scene, completed, args, counts, log, *, episode_number
                 "goal_source_elapsed_s": float(goal_time), "first_hit_elapsed_s": float(last.elapsed_s),
                 "initial_hand_xyz": first["observation"][:3].tolist(),
                 "initial_box_xyz": first["achieved_goal"].tolist(), "goal_xyz": first["desired_goal"].tolist(),
+                "goal_displacement_m": float(np.linalg.norm(first["desired_goal"] - first["achieved_goal"])),
+                "first_hit_displacement_m": float(np.linalg.norm(last.next_obs["achieved_goal"] - first["achieved_goal"])),
                 "last_event": last.event, "last_reward": float(last.reward),
                 "grasp": False, "place": True, "timeout": False, "task_terminated": True,
             })

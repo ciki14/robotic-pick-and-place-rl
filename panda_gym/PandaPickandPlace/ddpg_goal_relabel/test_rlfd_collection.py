@@ -11,8 +11,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ddpg_goal_relabel.agent import DDPG
-from ddpg_goal_relabel.pick_demo import scripted_pick_action
-from ddpg_goal_relabel.train import RLFD_STRATEGY, begin_collection_episode, main
+from ddpg_goal_relabel.pick_demo import ready_for_handoff, scripted_approach_action
+from ddpg_goal_relabel.train import RLFD_STRATEGY, main
 from goal_relabel_trial.action_bounds import action_bounds
 from goal_relabel_trial.object_observation import make_env
 from goal_relabel_trial.reward_rules import reward_for_step
@@ -35,11 +35,11 @@ def json_rows(path):
 
 @unittest.skipUnless(torch.cuda.is_available(), "DDPG integration requires CUDA")
 class RLfDCollectionTests(unittest.TestCase):
-    def test_only_verified_aligned_starts_are_eligible(self):
-        cases = (  # alignment probability, annealing horizon, conditional demo probability, reset kind
+    def test_no_assistance_means_no_script_and_no_aligned_reset(self):
+        cases = (  # Initial probability, annealing horizon, optional CLI multiplier, reset kind
             (0., 500, 1., "natural"),
             (1., 0, 1., "natural"),
-            (1., 500, 0., "aligned"),
+            (1., 500, 0., "natural"),
         )
         with tempfile.TemporaryDirectory() as tmp:
             for n, (aligned, duration, probability, kind) in enumerate(cases):
@@ -51,14 +51,6 @@ class RLfDCollectionTests(unittest.TestCase):
                     self.assertFalse(snapshot["scene"]["pick_demo_selected"])
                     self.assertEqual(len(snapshot["replay"]["demo_slots"]), 0)
                     self.assertEqual(snapshot["progress"]["pick_demo_attempts"], 0)
-            # Seed 20 has no candidate that passes the physical grasp-and-lift probe.
-            failed = collect(Path(tmp) / "failed", 1, 8, 1, "--no-synthetic", "--aligned-start-probability", "1",
-                             "--seed", "20")
-            self.assertTrue(failed["scene"]["alignment_requested"])
-            self.assertEqual(failed["scene"]["start_kind"], "natural")
-            self.assertFalse(failed["scene"]["pick_demo_selected"])
-            self.assertEqual(len(failed["replay"]["demo_slots"]), 0)
-            self.assertEqual(failed["progress"]["pick_demo_attempts"], 0)
 
     def test_timeout_keeps_unsuccessful_demonstration_and_annealing_ends_selection(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -68,11 +60,12 @@ class RLfDCollectionTests(unittest.TestCase):
             demo, natural = json_rows(path / "progress.jsonl")
         self.assertTrue(demo["timeout"] and demo["pick_demo_selected"])
         self.assertFalse(demo["events"]["grasped"])
-        self.assertEqual(demo["start_kind"], "aligned")
+        self.assertEqual(demo["start_kind"], "assisted")
+        self.assertIsNone(demo["handoff_step"])
         self.assertEqual(natural["start_kind"], "natural")
         self.assertFalse(natural["pick_demo_selected"])
         progress, replay = snapshot["progress"], snapshot["replay"]
-        self.assertEqual((progress["pick_demo_attempts"], progress["pick_demo_successes"]), (1, 0))
+        self.assertEqual((progress["pick_demo_attempts"], progress["approach_handoffs"]), (1, 0))
         self.assertLessEqual(replay["columns"][2][0], -20)
         np.testing.assert_array_equal(replay["demo_slots"], replay["real_fifo"][:1])
         self.assertEqual(len(replay["real_fifo"]), 2)
@@ -84,22 +77,23 @@ class RLfDCollectionTests(unittest.TestCase):
             options = ("--aligned-start-probability", "1", "--aligned-hold-closed-probability", "1")
             baseline = collect(full, 17, 24, 1, *options)
             before = collect(split, 1, 24, 1, *options)
-            self.assertEqual(before["scene"]["start_kind"], "aligned")
+            self.assertEqual(before["scene"]["start_kind"], "assisted")
             self.assertTrue(before["scene"]["pick_demo_selected"])
             self.assertFalse(before["scene"]["demo_grasped"])
             self.assertEqual(len(before["replay"]["demo_slots"]), 1)
-            grasp_step = baseline["progress"]["pick_demo_steps"]
-            self.assertGreater(grasp_step, 1)
-            main(["--resume", str(split), "--steps", str(grasp_step + 1)])
+            handoff_step = baseline["progress"]["pick_demo_steps"]
+            self.assertGreater(handoff_step, 1)
+            main(["--resume", str(split), "--steps", str(handoff_step)])
             after = load_resume(split, "DDPG")
-            self.assertTrue(after["scene"]["pick_demo_selected"] and after["scene"]["demo_grasped"])
+            self.assertTrue(ready_for_handoff(after["scene"]["obs"]))
+            self.assertFalse(after["scene"]["approach_active"] or after["scene"]["demo_grasped"])
             self.assertFalse(after["scene"]["hold_closed_selected"])
-            self.assertEqual(after["progress"]["pick_demo_successes"], 1)  # Budget already spent at this resume.
+            self.assertEqual(after["progress"]["approach_handoffs"], 1)
             main(["--resume", str(split), "--steps", "17"])
             restored = load_resume(split, "DDPG")
             progress = restored["progress"]
-            self.assertEqual((progress["pick_demo_attempts"], progress["pick_demo_successes"]), (1, 1))
-            self.assertEqual(progress["pick_demo_steps"], grasp_step)
+            self.assertEqual((progress["pick_demo_attempts"], progress["approach_handoffs"]), (1, 1))
+            self.assertEqual(progress["pick_demo_steps"], handoff_step)
             self.assertLess(progress["pick_demo_steps"], 17)
             self.assertGreater(progress["total_demo_draws"], 0)
             self.assertGreater(progress["updates"], 0)
@@ -116,10 +110,7 @@ class RLfDCollectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             # The older run stored the selected collector only in start_kind.
-            def historical_reset(env, args, run, strategy, **kwargs):
-                return begin_collection_episode(env, args, run, RLFD_STRATEGY, **kwargs)
-
-            with patch("ddpg_goal_relabel.train.begin_collection_episode", historical_reset):
+            with patch("ddpg_goal_relabel.train.DEFAULT_STRATEGY", RLFD_STRATEGY):
                 old = collect(directory, 4, 12, 1, "--aligned-start-probability", "1", "--pick-demo-max-grasps", "2")
             self.assertEqual(old["scene"]["start_kind"], "demo")
             self.assertFalse(old["scene"]["demo_grasped"])
@@ -141,17 +132,18 @@ class RLfDCollectionTests(unittest.TestCase):
         self.assertEqual(result["progress"]["pick_demo_successes"], 1)
         self.assertEqual(result["scene"]["start_kind"], "demo")
 
-    def test_policy_takes_over_at_grasp_and_only_real_future_carry_enters_her(self):
+    def test_policy_takes_over_before_grasp_and_only_real_future_carry_enters_her(self):
         policy_states = []
         policy_commands = []
-        horizon = 18
+        horizon = 24
 
         def lift(agent, state, noise):
             policy_states.append(state.copy())
             low, high = action_bounds(torch.from_numpy(state))
-            # Command a release after carrying, even though aligned policy episodes would force closing.
+            # First command a stationary closure, then carry, then deliberately let go.
             gripper = high[3] if state[26] >= (horizon - 1) / horizon - 1e-6 else low[3]
-            command = np.array([0., 0., min(.45, float(high[2])), float(gripper)], dtype=np.float32)
+            dz = min(.30, float(high[2])) if state[22] else 0.
+            command = np.array([0., 0., dz, float(gripper)], dtype=np.float32)
             policy_commands.append(command.copy())
             return command
 
@@ -159,19 +151,22 @@ class RLfDCollectionTests(unittest.TestCase):
             directory = Path(tmp)
             with patch.object(DDPG, "act", lift), patch("ddpg_goal_relabel.hindsight.generate") as pick_her:
                 snapshot = collect(directory, horizon + 1, horizon, 1, "--aligned-start-probability", "1",
-                                   "--aligned-hold-closed-probability", "1", "--max-her-fraction", ".8")
+                                   "--aligned-hold-closed-probability", "0", "--max-her-fraction", ".8")
             pick_her.assert_not_called()
             report, = json_rows(directory / "her_episodes.jsonl")
             row, = json_rows(directory / "progress.jsonl")
-        self.assertEqual(report["source_start_kind"], "aligned")
+        self.assertEqual(report["source_start_kind"], "assisted")
         self.assertTrue(report["source_pick_demo_selected"])
         self.assertFalse(report["source_hold_closed_selected"])
         self.assertTrue(row["aligned_start_requested"] and row["pick_demo_selected"])
-        self.assertTrue(row["episode_demo_grasped"])
+        self.assertFalse(row["episode_demo_grasped"])
+        self.assertTrue(row["events"]["grasped"])
         self.assertEqual(row["forced_hold_steps"], 0)
         self.assertEqual(row["aligned_totals"]["episodes"], 1)
         self.assertEqual(row["demo_totals"]["episodes"], 1)
-        self.assertEqual(row["aligned_policy_totals"]["episodes"], 0)
+        self.assertEqual(row["demo_totals"]["grasped"], 0)
+        self.assertEqual(row["aligned_policy_totals"]["grasped"], 1)
+        self.assertEqual(row["aligned_policy_totals"]["episodes"], 1)
         self.assertEqual(row["natural_totals"]["episodes"], 0)
         self.assertEqual(report["her_pick_prefix_transitions"], 0)
         path, = report["trajectories"]
@@ -179,19 +174,24 @@ class RLfDCollectionTests(unittest.TestCase):
         grasp_step = path["source_grasp_step"]
         self.assertLess(grasp_step, path["goal_source_step"])
         self.assertLessEqual(path["goal_source_step"], horizon)
-        self.assertEqual(row["episode_demo_steps"], grasp_step)
+        handoff_step = row["handoff_step"]
+        self.assertEqual(row["episode_demo_steps"], handoff_step)
+        self.assertEqual(grasp_step, handoff_step + 1)
+        self.assertGreaterEqual(path["first_hit_displacement_m"], GOAL_RADIUS)
         self.assertEqual(snapshot["progress"]["pick_demo_attempts"], 1)
-        self.assertEqual(snapshot["scene"]["start_kind"], "aligned")
+        self.assertEqual(snapshot["scene"]["start_kind"], "natural")
         self.assertFalse(snapshot["scene"]["pick_demo_selected"])  # Success budget was exhausted.
-        self.assertEqual(len(policy_states), horizon + 1 - grasp_step)
+        self.assertEqual(len(policy_states), horizon + 1 - handoff_step)
 
         replay = snapshot["replay"]
         index = {slot: i for i, slot in enumerate(replay["active"])}
         real = [index[slot] for slot in replay["real_fifo"]]
-        np.testing.assert_array_equal(replay["demo_slots"], replay["real_fifo"][:grasp_step])
+        np.testing.assert_array_equal(replay["demo_slots"], replay["real_fifo"][:handoff_step])
         states, actions, rewards, next_states, terminals = replay["columns"]
-        np.testing.assert_array_equal(policy_states, states[real[grasp_step:]])
-        np.testing.assert_array_equal(policy_commands, actions[real[grasp_step:]])
+        np.testing.assert_array_equal(policy_states, states[real[handoff_step:]])
+        np.testing.assert_array_equal(policy_commands, actions[real[handoff_step:]])
+        self.assertTrue(np.all(actions[real[:handoff_step], 3] >= 0))
+        self.assertLess(actions[real[handoff_step], 3], 0.)
         self.assertGreater(actions[real[horizon - 1], 3], 0.)
         her_slots, = replay["her_fifo"]
         her = [index[slot] for slot in her_slots]
@@ -201,13 +201,15 @@ class RLfDCollectionTests(unittest.TestCase):
         goal = np.asarray(path["goal_xyz"], dtype=np.float32)
         self.assertGreater(np.linalg.norm(goal - path["initial_box_xyz"]), GOAL_RADIUS)
         with closing(make_env(episode_horizon=horizon)) as env:
-            obs = Scene(env, row["reset_seed"], 1, aligned_start_probability=1.).obs
+            obs = Scene(env, row["reset_seed"], 1).obs
             for step, i in enumerate(real[:horizon], 1):
                 env.record_carry_substeps = bool(obs["holding"][0])
                 state = encode(obs, head_geometry="both")
                 np.testing.assert_array_equal(states[i], state)
-                if step <= grasp_step:
-                    np.testing.assert_array_equal(actions[i], scripted_pick_action(obs))
+                if step <= handoff_step:
+                    np.testing.assert_array_equal(actions[i], scripted_approach_action(obs))
+                if step == grasp_step:
+                    self.assertTrue(ready_for_handoff(obs))
                 after, reward, terminated, truncated, info = env.step(actions[i])
                 np.testing.assert_array_equal(next_states[i], encode(after, head_geometry="both"))
                 self.assertEqual(rewards[i], np.float32(reward))
