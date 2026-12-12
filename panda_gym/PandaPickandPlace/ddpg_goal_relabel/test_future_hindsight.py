@@ -234,7 +234,7 @@ class FutureHindsightTests(unittest.TestCase):
 
     def test_recovered_carry_starts_after_interruption_with_its_own_goal_radius(self):
         for key, value in (("_carry_continuous", False), ("_carry_substeps", []), ("_collision", True),
-                           ("_drop_event", True), ("_terminated", True), ("_truncated", True)):
+                           ("_grip_lost", True), ("_drop_event", True), ("_terminated", True), ("_truncated", True)):
             with self.subTest(key=key):
                 source = donor()
                 source[1][2][key] = value
@@ -251,7 +251,7 @@ class FutureHindsightTests(unittest.TestCase):
 
     def test_uncertified_steps_cannot_provide_future_goals(self):
         for key, value in (("_carry_continuous", False), ("_carry_substeps", []), ("_collision", True),
-                           ("_drop_event", True), ("holding", np.array([False]))):
+                           ("_grip_lost", True), ("_drop_event", True), ("holding", np.array([False]))):
             with self.subTest(key=key):
                 source = donor()
                 source[-1][2][key] = value

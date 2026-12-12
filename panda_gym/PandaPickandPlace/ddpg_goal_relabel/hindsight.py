@@ -16,9 +16,10 @@ def _real_carries(episode, start_step):
     grasp_step = None
     carry = []
     for step, (before, action, after) in enumerate(episode, start_step + 1):
+        lost = after.get("_grip_lost") or after.get("_drop_event")
         complete = (before["holding"][0] and after["holding"][0]
                     and after.get("_carry_continuous", False) and after.get("_carry_substeps")
-                    and not after.get("_drop_event") and not after.get("_collision"))
+                    and not lost and not after.get("_collision"))
         if complete:
             carry.append((step, before, action, after))
         if not complete or after.get("_terminated") or after.get("_truncated"):
@@ -27,8 +28,7 @@ def _real_carries(episode, start_step):
             carry = []
             grasp_step = None
         if (after.get("_grasp_event") and not before["holding"][0] and after["holding"][0]
-                and not (after.get("_collision") or after.get("_drop_event")
-                         or after.get("_terminated") or after.get("_truncated"))):
+                and not (after.get("_collision") or lost or after.get("_terminated") or after.get("_truncated"))):
             grasp_step = step
     if carry:
         yield grasp_step, carry
@@ -64,7 +64,7 @@ def _ends_at_release(episode, carry, start_step):
         return False
     before, _, after = episode[next_index]
     return bool(before["holding"][0] and (
-        after.get("_drop_event") or not after["holding"][0]
+        after.get("_grip_lost") or after.get("_drop_event") or not after["holding"][0]
         or any(not frame["holding"][0] for _, frame, _ in after.get("_carry_substeps", ()))))
 
 

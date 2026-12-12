@@ -29,7 +29,10 @@ class RewardWeights:
 
 
 DEFAULT_WEIGHTS = RewardWeights()
-DEFAULT_RELEASE_PENALTY_MODE = "off_target_release"
+# The saved reward mode also selects the matching grasp detector for checkpoint replay.
+GRIPPER_ACTIONS = "gripper_actions"
+DEFAULT_RELEASE_PENALTY_MODE = GRIPPER_ACTIONS
+OFF_TARGET_RELEASE = "off_target_release"
 LEGACY_RELEASE_PENALTY_MODE = "fall"
 FINGERS = frozenset((9, 10))
 _FACE_COS = math.cos(math.radians(15))
@@ -105,7 +108,7 @@ def inner_pad_links(contacts, hand_quat):
 
 
 def classify_contact(links, *, pad_links, closing, holding, aligned, width_matches,
-                     loaded_links=()):
+                     loaded_links=(), require_alignment=True):
     """Classify an actual hand/box intersection; empty space is always traversable."""
     if not links:
         return "clear"
@@ -115,9 +118,9 @@ def classify_contact(links, *, pad_links, closing, holding, aligned, width_match
     # fingers can deflect independently during transport. Opposing pad
     # forces still confirm the original pinch at an off-center wrist pose.
     bilateral = FINGERS.issubset(links) and FINGERS.issubset(loaded_links)
-    if holding and (aligned or bilateral):
+    if holding and (not require_alignment or aligned or bilateral):
         return "held"
-    if not aligned or not closing:
+    if not closing or (require_alignment and not aligned):
         return "collision"
     if width_matches and bilateral:
         return "grasp"

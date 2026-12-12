@@ -65,6 +65,11 @@ class CollectionTests(unittest.TestCase):
         update_assistance(scene, close, {"holding": [False]}, {"grasp_event": False, "drop_event": True}, False, 1.)
         self.assertFalse(scene.force_hold_active)
         self.assertTrue(scene.hold_closed_selected)  # Episode statistics retain the earlier selection.
+        # A slip and a recontact in one control step break the latch even without a penalty.
+        scene.force_hold_active = True
+        slip = {"grasp_event": False, "drop_event": False, "grip_lost": True}
+        update_assistance(scene, close, obs, slip, False, 1.)
+        self.assertFalse(scene.force_hold_active)
 
     @unittest.skipUnless(torch.cuda.is_available(), "DDPG collector integration requires CUDA")
     def test_open_approach_and_postgrasp_hold_survive_resume(self):

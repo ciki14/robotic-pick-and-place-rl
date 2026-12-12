@@ -221,7 +221,10 @@ class ReplayTests(unittest.TestCase):
                     self.assertEqual(row["per_updates"], row["updates"])
                 self.assertEqual(per_sample.call_count, episodes[-1]["updates"])
                 self.assertEqual(write_priorities.call_count, per_sample.call_count)
-                self.assertEqual(load_actor(Path(tmp) / "final.pt").head_geometry, "both")
+                actor = load_actor(Path(tmp) / "final.pt")
+                self.assertEqual(actor.head_geometry, "both")
+                self.assertEqual(actor.release_penalty_mode, "gripper_actions")
+                self.assertEqual(actor.reward_weights.grasp, 10.)
 
 
 class NetworkTests(unittest.TestCase):
@@ -243,7 +246,9 @@ class NetworkTests(unittest.TestCase):
                         checkpoint["head_geometry"] = mode
                     path = Path(tmp) / "model.pt"
                     torch.save(checkpoint, path)
-                    torch.testing.assert_close(load_actor(path)(states), expected, atol=0, rtol=0)
+                    loaded = load_actor(path)
+                    self.assertEqual(loaded.release_penalty_mode, "off_target_release")
+                    torch.testing.assert_close(loaded(states), expected, atol=0, rtol=0)
 
     @unittest.skipUnless(torch.cuda.is_available(), "DDPG optimizer test requires CUDA")
     def test_bounded_actions_and_independent_target_updates(self):

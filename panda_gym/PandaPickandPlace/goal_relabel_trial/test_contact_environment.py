@@ -233,7 +233,8 @@ class ContactTaskTests(unittest.TestCase):
     def test_table_and_airborne_releases_under_current_and_historical_rewards(self):
         # A supported release, a second physical pinch, then a release in mid-air.
         for mode, weight, table_drops, total_grasps, total_drops in (
-                ("off_target_release", 15., 1, 2, 2), ("fall", 15., 0, 2, 1), ("fall", None, 0, 1, 0)):
+                ("gripper_actions", 15., 1, 2, 2), ("off_target_release", 15., 1, 2, 2),
+                ("fall", 15., 0, 2, 1), ("fall", None, 0, 1, 0)):
             weights = RewardWeights(drop=weight)
             with self.subTest(mode=mode, weight=weight), closing(make_env(weights=weights, release_penalty_mode=mode)) as env:
                 obs, _ = env.reset(seed=42)
@@ -286,7 +287,7 @@ class ContactTaskTests(unittest.TestCase):
 
     def test_release_uses_goal_tolerance_at_loss_in_three_dimensions(self):
         # A slip on the first substep can reach the goal before a legal held placement.
-        with closing(make_env()) as env:
+        with closing(make_env(release_penalty_mode="off_target_release")) as env:
             task = env.unwrapped.task
             radius = task.distance_threshold
             for distance, cost in ((radius - .001, 0.), (radius, 15.), (radius + .001, 15.)):
@@ -311,7 +312,7 @@ class ContactTaskTests(unittest.TestCase):
                         self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt))
 
     def test_two_separate_losses_in_one_action_are_each_charged_once(self):
-        with closing(make_env()) as env:
+        with closing(make_env(release_penalty_mode="off_target_release")) as env:
             env.reset(seed=42)
             task = env.unwrapped.task
             sequence = iter(("grasp", "clear", "grasp", "clear"))
@@ -330,6 +331,47 @@ class ContactTaskTests(unittest.TestCase):
             self.assertFalse(terminated or truncated or info["holding"] or info["grasp_event"])
             self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt) - 30.)
 
+    def test_only_active_physical_release_outside_goal_is_charged(self):
+        cases = (
+            # action, object distance relative to the goal tolerance, expected drop cost
+            (1., 1.1, 15.), (1., .9, 0.), (0., 1.1, 0.), (-1., 1.1, 0.),
+        )
+        with closing(make_env()) as env:
+            self.assertEqual(env.release_penalty_mode, "gripper_actions")
+            task = env.unwrapped.task
+            for grip, distance, cost in cases:
+                with self.subTest(grip=grip, distance=distance):
+                    env.reset(seed=42)
+                    env.holding = True
+                    action = np.array([0., 0., 0., grip], dtype=np.float32)
+                    goal = task.get_goal()
+                    position = goal + [0., 0., distance * task.distance_threshold]
+
+                    def lose_grip(closing):
+                        env.holding = False
+                        return "clear", False
+
+                    with patch.object(env, "_inspect", side_effect=lose_grip), \
+                            patch.object(task, "get_achieved_goal", return_value=position):
+                        obs, reward, terminated, truncated, info = env.step(action)
+                        self.assertTrue(info["grip_lost"])
+                        self.assertFalse(terminated or truncated or info["place_event"] or obs["holding"][0])
+                        self.assertEqual(info["drop_event"], bool(cost))
+                        self.assertEqual(info["drop_event_count"], int(bool(cost)))
+                        self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt) - cost)
+                        _, reward, _, _, info = env.step(action)
+                        self.assertFalse(info["grip_lost"] or info["drop_event"])
+                        self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt))
+
+            env.reset(seed=42)
+            env.holding = True
+            action = np.array([0., 0., 0., 1.], dtype=np.float32)
+            with patch.object(env, "_inspect", return_value=("held", True)):
+                obs, reward, _, _, info = env.step(action)
+            self.assertTrue(obs["holding"][0])
+            self.assertFalse(info["drop_event"] or info["grip_lost"])
+            self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt))
+
     def test_dense_distance_and_user_weights_use_executed_time(self):
         weights = RewardWeights(arm=2.0, gripper=3.0, time=4.0, distance=1.7)
         with closing(make_env("PandaPickAndPlaceDense-v3", weights=weights)) as env:
@@ -345,6 +387,7 @@ class ContactTaskTests(unittest.TestCase):
     def test_first_inner_pad_can_close_but_cannot_push_for_a_long_time(self):
         # Isolate the temporal rule with controlled collision and force readings.
         task = object.__new__(ContactTask)
+        task.release_penalty_mode = "off_target_release"
         task.observe_only = False
         task.client = Mock()
         task.robot_id, task.box_id = 1, 2
@@ -381,6 +424,70 @@ class ContactTaskTests(unittest.TestCase):
         task.client.getBasePositionAndOrientation.return_value = ([0., 0., 0.], q)
         task.pending_time = 0.081
         self.assertEqual(task._inspect(True)[0], "collision")
+
+    def test_loaded_bilateral_pinch_after_prolonged_single_finger_contact(self):
+        # Feed controlled Bullet readings into the real substep/event/reward path.
+        with closing(make_env()) as env:
+            env.reset(seed=42)
+            q = [0., 0., 0., 1.]
+            left = (None, 1, 2, 9, -1, None, None, (0, 1, 0), -.0001, 2.)
+            right = (None, 1, 2, 10, -1, None, None, (0, -1, 0), -.0001, 2.)
+            client = Mock(wraps=env.client)
+            client.getLinkState.return_value = ([0., 0., .02], q)
+            client.getBasePositionAndOrientation.return_value = ([0., 0., .02], q)
+            action = np.array([0., 0., 0., -1.], dtype=np.float32)
+            with patch.object(env, "client", client), patch.object(env.robot, "get_fingers_width", return_value=.04):
+                client.getClosestPoints.return_value = client.getContactPoints.return_value = [left]
+                # Keep the first contact longer than the old 80 ms limit, then
+                # move the cube 19 mm, still at table height and now off-center.
+                for _ in range(int(.08 / env.sim.dt) + 2):
+                    obs, _, _, _, info = env.step(action)
+                    self.assertFalse(info["grasp_event"] or obs["holding"][0])
+                    self.assertTrue(info["pick_collision"])
+                    self.assertEqual(info["pick_collision_cost"], 5.)
+                client.getBasePositionAndOrientation.return_value = ([.019, 0., .02], q)
+                obs, _, _, _, info = env.step(action)
+                self.assertFalse(info["grasp_event"] or obs["holding"][0])
+                client.getClosestPoints.return_value = client.getContactPoints.return_value = [left, right]
+                client.getClosestPoints.side_effect = [[left]] + [[left, right]] * (env.sim.n_substeps - 1)
+                obs, reward, _, _, info = env.step(action)
+                self.assertTrue(info["grasp_event"] and obs["holding"][0])
+                self.assertFalse(info["collision"])
+                self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt, grasp=True))
+                client.getClosestPoints.side_effect = None
+                _, reward, _, _, info = env.step(action)
+                self.assertFalse(info["grasp_event"])
+                self.assertAlmostEqual(reward, reward_for_step(action, env.sim.dt))
+
+    def test_grasp_requires_closing_matching_width_and_both_loaded_inner_pads(self):
+        with closing(make_env()) as env:
+            q = [0., 0., 0., 1.]
+            left = (None, 1, 2, 9, -1, None, None, (0, 1, 0), -.0001, 2.)
+            right = (None, 1, 2, 10, -1, None, None, (0, -1, 0), -.0001, 2.)
+            unweighted_right = (*right[:-1], 0.)
+            outer_right = (*right[:7], (0, 1, 0), *right[8:])
+            palm = (*left[:3], 8, *left[4:])
+            cases = (
+                ("idle", [left, right], .04, 0., False),
+                ("opening", [left, right], .04, 1., False),
+                ("too wide", [left, right], .065, -1., False),
+                ("one unloaded", [left, unweighted_right], .04, -1., False),
+                ("outer finger", [left, outer_right], .04, -1., True),
+                ("palm touching", [left, right, palm], .04, -1., True),
+            )
+            for label, contacts, width, grip, collision_required in cases:
+                with self.subTest(label=label):
+                    env.reset(seed=42)
+                    client = Mock(wraps=env.client)
+                    client.getLinkState.return_value = ([0., 0., .02], q)
+                    client.getBasePositionAndOrientation.return_value = ([0., 0., .02], q)
+                    client.getClosestPoints.return_value = client.getContactPoints.return_value = contacts
+                    action = np.array([0., 0., 0., grip], dtype=np.float32)
+                    with patch.object(env, "client", client), patch.object(env.robot, "get_fingers_width", return_value=width):
+                        obs, _, _, _, info = env.step(action)
+                    self.assertFalse(info["grasp_event"] or obs["holding"][0])
+                    if collision_required:
+                        self.assertTrue(info["collision"] and info["pick_collision"])
 
     def test_relabelled_finger_positions_match_loaded_native_fingers(self):
         # Seed 44 stays in a rigid pinch. Seed 43 is held on the native table,
