@@ -9,6 +9,7 @@ from torch.nn import functional as F
 
 from goal_relabel_trial.action_bounds import action_bounds
 from goal_relabel_trial.relative_geometry import HEAD_GEOMETRY_DIMS
+from goal_relabel_trial.reward_rules import OFF_TARGET_RELEASE, RewardWeights
 from goal_relabel_trial.train import ACTION_DIM, ARM_INIT_GAIN, HIDDEN_SIZES, NEUTRAL_MARGIN, STATE_DIM, SpatialInputs
 
 
@@ -64,6 +65,8 @@ def load_actor(path, device="cpu"):
     actor = Actor(head_geometry=checkpoint.get("head_geometry", "none"),
                   output_activation=checkpoint.get("output_activation", "tanh")).to(device)
     actor.load_state_dict(checkpoint["actor"])
+    actor.release_penalty_mode = checkpoint.get("release_penalty_mode", OFF_TARGET_RELEASE)
+    actor.reward_weights = RewardWeights(**checkpoint.get("weights", {}))
     return actor.eval()
 
 

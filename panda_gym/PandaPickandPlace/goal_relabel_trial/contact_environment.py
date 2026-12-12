@@ -6,11 +6,13 @@ from numbers import Integral
 
 if __package__:
     from .episode_clock import EpisodeProgressObservation, episode_progress
-    from .reward_rules import (DEFAULT_RELEASE_PENALTY_MODE, DEFAULT_WEIGHTS, FINGERS, LEGACY_RELEASE_PENALTY_MODE,
+    from .reward_rules import (DEFAULT_RELEASE_PENALTY_MODE, DEFAULT_WEIGHTS, FINGERS, GRIPPER_ACTIONS,
+                               LEGACY_RELEASE_PENALTY_MODE, OFF_TARGET_RELEASE,
                                classify_contact, grasp_alignment, inner_pad_links, reward_costs, reward_for_step)
 else:
     from episode_clock import EpisodeProgressObservation, episode_progress
-    from reward_rules import (DEFAULT_RELEASE_PENALTY_MODE, DEFAULT_WEIGHTS, FINGERS, LEGACY_RELEASE_PENALTY_MODE,
+    from reward_rules import (DEFAULT_RELEASE_PENALTY_MODE, DEFAULT_WEIGHTS, FINGERS, GRIPPER_ACTIONS,
+                              LEGACY_RELEASE_PENALTY_MODE, OFF_TARGET_RELEASE,
                               classify_contact, grasp_alignment, inner_pad_links, reward_costs, reward_for_step)
 
 
@@ -32,7 +34,7 @@ class ContactTask(gym.Wrapper):
         super().__init__(env)
         self.observation_space = gym.spaces.Dict({**env.observation_space.spaces, "holding": gym.spaces.MultiBinary(1)})
         self.weights = weights
-        if release_penalty_mode not in (DEFAULT_RELEASE_PENALTY_MODE, LEGACY_RELEASE_PENALTY_MODE):
+        if release_penalty_mode not in (GRIPPER_ACTIONS, OFF_TARGET_RELEASE, LEGACY_RELEASE_PENALTY_MODE):
             raise ValueError(f"Unknown release penalty mode: {release_penalty_mode!r}.")
         self.release_penalty_mode = release_penalty_mode
         self.dense = dense
@@ -106,16 +108,19 @@ class ContactTask(gym.Wrapper):
         loaded = {p[3] for p in manifold if p[3] in links & FINGERS and p[8] <= 0 and p[9] > 0}
         pads = inner_pad_links(points, quat)
         bilateral = FINGERS.issubset(loaded & pads)
-        if self.pending_origin is not None:
-            # A centered first pad may make contact sooner than the second one.
-            # It may not shove the object, abandon the close, or push indefinitely.
+        historical = self.release_penalty_mode != GRIPPER_ACTIONS
+        if historical and self.pending_origin is not None:
+            # Only old checkpoints inferred a shove from world displacement and time.
             self.pending_time += self.substep_dt
             displacement = np.linalg.norm(np.asarray(box) - self.pending_origin)
             if not closing or not aligned or self.pending_time > 0.08 or displacement > 0.003:
                 return "collision", False
+        # A legal pinch can move with the wrist. Measure load at the pads, not lift
+        # height, a fixed wrist pose or motion relative to the first point of contact.
         event = classify_contact(links, pad_links=pads, closing=closing, holding=self.holding,
-                                 aligned=aligned, width_matches=width_matches, loaded_links=loaded)
-        if event == "closing" and self.pending_origin is None:
+                                 aligned=aligned, width_matches=width_matches, loaded_links=loaded,
+                                 require_alignment=historical)
+        if historical and event == "closing" and self.pending_origin is None:
             self.pending_origin = np.array(box)
             self.pending_time = 0.0
         elif event == "grasp":
@@ -154,6 +159,7 @@ class ContactTask(gym.Wrapper):
             raise gym.error.ResetNeeded("Reset the contact task before another action.")
         command = np.clip(np.asarray(action, dtype=np.float32), self.action_space.low, self.action_space.high)
         grasp = placed = collision = False
+        grip_lost = closing_contact = False
         drop_count = 0
         substeps = 0
         was_holding = self.holding
@@ -164,6 +170,7 @@ class ContactTask(gym.Wrapper):
 
         def advance():
             nonlocal substeps, grasp, placed, collision, drop_count, continuous_hold
+            nonlocal grip_lost, closing_contact
             for _ in range(self.sim.n_substeps):
                 self.client.stepSimulation()
                 substeps += 1
@@ -172,6 +179,8 @@ class ContactTask(gym.Wrapper):
                 if self.observe_only:
                     continue
                 physically_released = held_before_substep and not self.holding
+                grip_lost |= physically_released
+                closing_contact |= event == "closing"
                 continuous_hold = continuous_hold and self.holding
                 if event == "collision":
                     collision = True
@@ -186,6 +195,11 @@ class ContactTask(gym.Wrapper):
                 if self.weights.drop is not None:
                     if self.release_penalty_mode == LEGACY_RELEASE_PENALTY_MODE:
                         if self._fell_after_release(was_holding and held_before_substep and not self.holding):
+                            drop_count = 1
+                    elif self.release_penalty_mode == GRIPPER_ACTIONS:
+                        # One off-target opening that releases a held object costs
+                        # one penalty. Passive loss still breaks the physical carry.
+                        if was_holding and command[-1] > 0 and physically_released and not self._object_at_goal():
                             drop_count = 1
                     elif physically_released and not self._object_at_goal():
                         drop_count += 1
@@ -211,6 +225,10 @@ class ContactTask(gym.Wrapper):
             return self._with_holding(obs), native_reward, native_terminated, truncated, info
         if self.weights.drop is not None:
             grasp &= self.holding
+        if self.release_penalty_mode == GRIPPER_ACTIONS and closing_contact and not was_holding and not grasp:
+            # A one-sided sweep can still cost a pick collision. Decide at the end
+            # of this command so the first pad cannot veto a subsequent legal pinch.
+            collision = True
         self.grasp_awarded |= grasp
         deadline = self.episode_horizon is not None and self.episode_steps >= self.episode_horizon
         timeout = deadline and not placed
@@ -230,7 +248,7 @@ class ContactTask(gym.Wrapper):
         return self._with_holding(obs), reward, terminated, truncated, {
             **info, "native_success": bool(info["is_success"]), "native_reward": float(native_reward),
             "is_success": placed, "collision": collision, "timeout": timeout, "grasp_event": grasp, "place_event": placed,
-            "drop_event": bool(drop_count), "drop_event_count": drop_count,
+            "drop_event": bool(drop_count), "drop_event_count": drop_count, "grip_lost": grip_lost,
             "pick_collision": pick_collision, "pick_collision_cost": self.weights.pick_collision * pick_collision,
             "carry_continuous": bool(continuous_hold and not collision), "carry_substeps": carry_substeps,
             "holding": self.holding, "step_duration": duration, "arm_cost": arm, "gripper_cost": gripper,
