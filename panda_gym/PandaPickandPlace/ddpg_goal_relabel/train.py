@@ -27,6 +27,7 @@ from ddpg_goal_relabel.reporting import (
     configure_cli_output, count_collisions, count_episode, format_episode, future_place_totals, new_group_totals,
 )
 from goal_relabel_trial.action_bounds import bounds_numpy
+from goal_relabel_trial.episode_rates import RecentEpisodes
 from goal_relabel_trial.object_observation import make_env
 from goal_relabel_trial.relative_geometry import HEAD_GEOMETRY_DIMS
 from goal_relabel_trial.reward_rules import DEFAULT_RELEASE_PENALTY_MODE, RewardWeights
@@ -347,6 +348,8 @@ def train(args):
         config["pick_demo_probability"] = 0.0
     run = TrainingProgress(**saved["progress"]) if saved is not None else TrainingProgress()
     rebuild_groups = saved is not None and "group_totals" not in saved["progress"]
+    rebuild_recent = saved is not None and "recent_episodes" not in saved
+    recent = RecentEpisodes(saved.get("recent_episodes", ()) if saved is not None else ())
     if run.steps > args.steps:
         raise ValueError(f"--max-steps must be at least the {run.steps} steps already saved.")
     if saved is not None:
@@ -391,7 +394,12 @@ def train(args):
                 # The log now ends at the committed offset. Recount once for pre-group checkpoints.
                 with progress_path.open(encoding="utf-8") as history:
                     for line in history:
-                        count_episode(run.group_totals, json.loads(line))
+                        past = json.loads(line)
+                        group = count_episode(run.group_totals, past)
+                        if rebuild_recent:
+                            recent.add(past["events"]["grasped"], past["events"]["placed"], group == "natural")
+            elif rebuild_recent:
+                recent.restore_log(progress_path)
             her_log = (stack.enter_context(open_run_log(args.out / "her_episodes.jsonl", offsets.get("her")))
                        if args.synthetic else None)
             write_json(args.out / "config.json", config)
@@ -406,6 +414,7 @@ def train(args):
                     positions["her"] = log_offset(her_log)
                 save_resume(args.out, "DDPG", {
                     "steps": run.steps, "progress": asdict(run), "scene": scene_state(scene),
+                    "recent_episodes": recent.snapshot(),
                     "actor_use_time": args.actor_use_time,
                     "agent": {name: getattr(agent, name).state_dict() for name in TRAINING_COMPONENTS},
                     "replay": replay.state_dict(), "rng": capture_rng(device),
@@ -554,6 +563,8 @@ def train(args):
                     if approach:
                         row["handoff_step"] = scene.handoff_step
                     row["episode_group"] = count_episode(run.group_totals, row)
+                    recent.add(events["grasped"], events["placed"], row["episode_group"] == "natural")
+                    row["recent_100"] = recent.summary()
                     progress.write(json.dumps(row, allow_nan=False) + "\n")
                     print(format_episode(row, args.steps), flush=True)
                     run.episode_return, run.her_draws, run.episode_demo_draws = 0.0, 0, 0
@@ -575,7 +586,7 @@ def train(args):
                        "noise_sigma": exploration_sigma(args, run.steps),
                        "steps": run.steps, "episodes": run.episodes, "updates": run.updates, "natural_totals": run.natural,
                        "aligned_totals": run.aligned, "total_grasp_events": run.grasp_events,
-                       "her_strategy": her_strategy, **demo_totals(run),
+                       "her_strategy": her_strategy, "recent_100": recent.summary(), **demo_totals(run),
                        "hold_closed_selected_episodes": run.hold_closed_selected_episodes,
                        "total_forced_hold_steps": run.forced_hold_steps, "total_pick_collisions": run.pick_collisions,
                        "total_drop_events": run.drop_events, "release_penalty_mode": args.release_penalty_mode,

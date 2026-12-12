@@ -18,6 +18,7 @@ from ddpg_goal_relabel.reporting import count_episode, format_episode, new_group
 from ddpg_goal_relabel.train import collection_action, main, select_hold_closed, update_assistance
 from goal_relabel_trial.action_bounds import action_bounds
 from goal_relabel_trial.contact_environment import ContactTask
+from goal_relabel_trial.episode_rates import RecentEpisodes
 from goal_relabel_trial.training_resume import load_resume, save_resume
 
 
@@ -56,6 +57,7 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual(lines[1:], [format_episode(row, 10) for row in rows])
             self.assertIn("natural timeout", lines[-1])
             self.assertIn("natural[2] 0/2/0 RLfD[0] 0/0/0 forced[0] 0/0/0", lines[-1])
+            self.assertIn("last   2 grasp/place 0.00/0.00 natural[  2] 0.00/0.00", lines[-1])
 
     def test_single_line_reports_episode_counts_by_policy_group(self):
         row = dict(steps=123456, episode=2000, events={"placed": True}, timeout=False,
@@ -64,21 +66,47 @@ class CollectionTests(unittest.TestCase):
                        "natural": dict(grasped=75, collision_episodes=12, placed=25, episodes=100),
                        "rlfd": dict(grasped=8, collision_episodes=2, placed=5, episodes=10),
                        "forced": dict(grasped=5, collision_episodes=1, placed=3, episodes=5)})
+        window = RecentEpisodes()
+        window.add(True, True, False)
+        row["recent_100"] = window.summary()
         line = format_episode(row, 1638400)
-        self.assertEqual(line, "Episode 2000 [123456/1638400] natural placed | "
-                               "grasp/collision/place natural[100] 75/12/25 RLfD[10] 8/2/5 forced[5] 5/1/3 | OU 0.030")
+        self.assertTrue(line.startswith("Episode 2000"))
+        self.assertIn("natural placed", line)
+        self.assertIn("OU 0.030 | last   1 grasp/place 1.00/1.00 natural[  0]   --/  --", line)
+        self.assertTrue(line.endswith("grasp/collision/place natural[100] 75/12/25 RLfD[10] 8/2/5 forced[5] 5/1/3"))
         self.assertTrue(line.isascii())
         self.assertEqual(line.splitlines(), [line])
         self.assertNotIn("%", line)
 
         row.update(episode_group="rlfd", pick_demo_selected=True, start_kind="assisted",
                    handoff_step=None, events={"placed": False})
+        for i in range(100):
+            window.add(i < 82, i < 80, True)
+        row.update(episode=1234567, steps=1638400, recent_100=window.summary())
+        row["group_totals"]["natural"]["episodes"] = 1000000
         del row["noise_sigma"]
-        self.assertIn("RLfD no handoff", format_episode(row, 1638400))
+        other = format_episode(row, 1638400)
+        self.assertIn("RLfD no handoff", other)
+        self.assertIn("last 100 grasp/place 0.82/0.80 natural[100] 0.82/0.80", other)
+        self.assertEqual([i for i, char in enumerate(line) if char == "|"],
+                         [i for i, char in enumerate(other) if char == "|"])
         row["handoff_step"] = 9
         self.assertIn("RLfD truncated", format_episode(row, 1638400))
         row["timeout"] = True
         self.assertIn("RLfD timeout", format_episode(row, 1638400))
+
+    def test_recent_window_evicts_oldest_and_keeps_natural_denominators(self):
+        recent = RecentEpisodes()
+        self.assertIsNone(recent.summary()["place_rate"])
+        recent.add(True, True, True)
+        for _ in range(98):
+            recent.add(False, False, True)
+        recent.add(True, True, False)
+        self.assertEqual(recent.summary()["grasp_rate"], .02)
+        restored = RecentEpisodes(recent.snapshot())
+        restored.add(True, False, True)
+        self.assertEqual(restored.summary(), dict(episodes=100, grasp_rate=.02, place_rate=.01,
+                         natural_episodes=99, natural_grasp_rate=1/99, natural_place_rate=0.))
 
     def test_group_counts_follow_executed_actions_once_per_episode(self):
         groups = new_group_totals()
@@ -241,6 +269,8 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual(row["episode_group"], "forced")
             self.assertIn("forced timeout", label)
             self.assertEqual(row["group_totals"]["forced"]["episodes"], 1)
+            self.assertEqual(row["recent_100"]["grasp_rate"], 1.)
+            self.assertEqual(row["recent_100"]["natural_episodes"], 0)
             self.assertEqual(row["group_totals"]["rlfd"]["episodes"], 0)
             self.assertEqual(row["handoff_step"], handoff)
             self.assertEqual(row["episode_her_future_place_generated"], 1)
@@ -279,10 +309,11 @@ class CollectionTests(unittest.TestCase):
             del checkpoint["her_strategy"]
             del checkpoint["progress"]["report_counts_from_step"]
             del checkpoint["progress"]["group_totals"]
+            del checkpoint["recent_episodes"]
             progress_log = path / "progress.jsonl"
             first = json.loads(progress_log.read_text(encoding="utf-8"))
             self.assertEqual(first["episode"], 1)
-            del first["episode_group"], first["group_totals"]
+            del first["episode_group"], first["group_totals"], first["recent_100"]
             old_line = (json.dumps(first) + "\n").encode("utf-8")
             progress_log.write_bytes(old_line)
             checkpoint["log_offsets"]["progress"] = len(old_line)
@@ -299,6 +330,7 @@ class CollectionTests(unittest.TestCase):
             rows = [json.loads(line) for line in progress_log.read_text(encoding="utf-8").splitlines()]
             self.assertEqual([row["episode"] for row in rows], [1, 2, 3])
             self.assertEqual([row["group_totals"]["natural"]["episodes"] for row in rows[1:]], [2, 3])
+            self.assertEqual([row["recent_100"]["natural_episodes"] for row in rows[1:]], [2, 3])
             last = rows[-1]
             self.assertEqual(last["report_counts_from_step"], 6)
             self.assertIn("natural timeout", format_episode(last, 15))
