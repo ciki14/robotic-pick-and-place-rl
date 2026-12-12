@@ -350,9 +350,12 @@ def generate(episode, rng, *, max_grasps=2, max_place_steps=8, max_approach_step
     if any(not np.array_equal(frame["object_size"], object_size)
            for start, _, end in episode for frame in (start, end)):
         return []
-    initial_rotation = Rotation.from_euler("xyz", initial["observation"][10:13])
-    initial_z_extent = 0.5 * np.dot(object_size, np.abs(initial_rotation.as_matrix()[2]))
-    table_z = float(initial["achieved_goal"][2] - initial_z_extent + object_size[2] / 2)
+    # Tabletop-only relabels always rest on the Panda table at world z=0.
+    table_z = float(object_size[2]) / 2
+    if allow_airborne:
+        initial_rotation = Rotation.from_euler("xyz", initial["observation"][10:13])
+        initial_z_extent = 0.5 * np.dot(object_size, np.abs(initial_rotation.as_matrix()[2]))
+        table_z = float(initial["achieved_goal"][2] - initial_z_extent + object_size[2] / 2)
     if not np.isfinite(initial["observation"][6]):
         raise ValueError("Measured reset aperture must be finite.")
     durations = np.asarray([_duration(end, dt) for _, _, end in episode])

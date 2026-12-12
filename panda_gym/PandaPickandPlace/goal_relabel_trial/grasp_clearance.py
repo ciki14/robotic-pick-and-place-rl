@@ -129,7 +129,7 @@ def loaded_finger_positions(hand, quat, cube, cube_rotation, object_size, start_
         client.resetSimulation()
         client.setAdditionalSearchPath(pybullet_data.getDataPath())
         client.setTimeStep(_PHYSICS_DT)
-        # A suspended synthetic box stays at its assigned pose until the jaws load.
+        # Isolate finger contact forces in this wrist-aligned reference scene.
         client.setGravity(0, 0, 0)
         # Actual Cartesian control permits the small wrist motions that determine
         # how many inner-pad contacts share the load during a pinch.
