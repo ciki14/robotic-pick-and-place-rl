@@ -145,7 +145,7 @@ class Calibration:
             mae, accuracy = score["mae"], score["ranking_accuracy"]
             metrics = (f" Held-out MAE {mae:.3f}." if mae is not None else " Held-out MAE unavailable.")
             if accuracy is not None:
-                metrics += f" Within-state ranking accuracy {accuracy:.1%} ({score['ranking_pairs']} pairs)."
+                metrics += f" Correctly ranked pairs {score['ranking_correct']}/{score['ranking_pairs']}."
         print(f"Finished MC {phase} with {report['fit_samples']} fit samples, "
               f"{report['heldout_samples']} held out, {report['updates']} critic-only updates.{metrics}", flush=True)
 

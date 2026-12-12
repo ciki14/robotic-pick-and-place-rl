@@ -55,9 +55,9 @@ ALIGNED_START_PROBABILITY = 0.5
 
 ALIGNED_START_ANNEAL_EPISODES = 500
 
-HER_MAX_PROBABILITY = 1.0  # 第一个真实回合中，每条合格 HER 轨迹的保留概率（0 到 1）。
+HER_MAX_PROBABILITY = 1.0  # Probability of retaining each eligible HER trajectory in the first real episode.
 
-HER_ANNEAL_EPISODES = 500  # 所有并行环境累计完成到第几个真实回合时，保留概率降至 0。
+HER_ANNEAL_EPISODES = 500  # Completed real episodes across all workers when the retention probability reaches zero.
 
 LEGACY_STATE_DIM = 24
 
