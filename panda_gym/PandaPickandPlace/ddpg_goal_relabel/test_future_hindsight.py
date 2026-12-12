@@ -47,6 +47,18 @@ def donor():
     return [(open_, close, grasp), (start, carry, first), (middle, carry * .5, last)]
 
 
+def carry_at(*positions):
+    source = []
+    before = frame(0, 0)
+    for step, x in enumerate(positions, 1):
+        final = frame(x, step)
+        after = {**final, "_carry_substeps": [(.04, final, True)], "_carry_continuous": True,
+                 "_step_duration": .04}
+        source.append((before, np.zeros(4, dtype=np.float32), after))
+        before = final
+    return source
+
+
 class FutureHindsightTests(unittest.TestCase):
     def test_jittered_pick_does_not_spend_grasp_budget_and_reports_checked_prefixes(self):
         # Two verified closing poses. The long prefix repeatedly reverses before a second approach.
@@ -226,13 +238,15 @@ class FutureHindsightTests(unittest.TestCase):
             with self.subTest(key=key):
                 source = donor()
                 source[1][2][key] = value
+                self.assertEqual(list(future_place_paths(source, np.random.default_rng(0))), [])
+                # The .11 m goal first matches at .068 m, only .040 m from the
+                # recovered start. An extra .012 m of actual movement qualifies.
+                source[2][2]["_carry_substeps"][1] = (.016, frame(.08, 3), True)
                 (path, grasp_step, goal_step, _), = future_place_paths(source, np.random.default_rng(0))
                 self.assertIsNone(grasp_step)
                 self.assertEqual(([t.episode_step for t in path], goal_step), ([3], 3))
                 np.testing.assert_array_equal(path[0].obs["achieved_goal"], source[2][0]["achieved_goal"])
-                # The remaining .068 m goal is far from the original grasp at 0, but only
-                # .040 m from the recovered segment's start at .028 m.
-                source[2][2]["_carry_substeps"] = source[2][2]["_carry_substeps"][:-1]
+                source[2][2]["_carry_substeps"] = [(.016, frame(.068, 3), True)]
                 self.assertEqual(list(future_place_paths(source, np.random.default_rng(0))), [])
 
     def test_uncertified_steps_cannot_provide_future_goals(self):
@@ -253,8 +267,58 @@ class FutureHindsightTests(unittest.TestCase):
         rng = np.random.default_rng(0)
         self.assertEqual(list(future_place_paths(source, rng, max_goals=0)), [])
         paths = list(future_place_paths(source, rng, max_goals=10))
-        self.assertEqual(len(paths), 2)
-        self.assertEqual(len({tuple(path[0].obs["desired_goal"]) for path, *_ in paths}), 2)
+        self.assertEqual(len(paths), 1)
+        self.assertAlmostEqual(paths[0][0][0].obs["desired_goal"][0], .11)
+        legacy = list(future_place_paths(source, rng, max_goals=10, measured_place_goal=False))
+        self.assertEqual(len(legacy), 2)
+        self.assertEqual(len({tuple(path[0].obs["desired_goal"]) for path, *_ in legacy}), 2)
+
+    def test_release_prefers_latest_supported_sample_and_excludes_action_that_loses_grip(self):
+        for penalty_recorded, opening in ((True, .8), (False, 0.)):
+            with self.subTest(penalty_recorded=penalty_recorded, opening=opening):
+                source = carry_at(.025, .045, .066, .085, .112, .14, .112)
+                # The last .112 observation is the one just before release. A
+                # later unloaded sample and all samples of the loss action are ineligible.
+                source[-1][2]["_carry_substeps"].append((.04, frame(.146, 7), False))
+                before = source[-1][2]
+                command = np.array([0., 0., 0., opening], dtype=np.float32)
+                source.append((before, command, {**frame(.15, 8, held=False), "_drop_event": penalty_recorded,
+                              "_carry_substeps": [(.01, frame(.149, 8), True)]}))
+                for seed in range(8):
+                    paths = list(future_place_paths(source, np.random.default_rng(seed), max_goals=5, start_step=20))
+                    path, _, goal_step, goal_time = paths[0]
+                    self.assertAlmostEqual(path[0].obs["desired_goal"][0], .112)
+                    self.assertEqual((goal_step, goal_time), (27, .04))
+                    self.assertEqual(path[-1].episode_step, 23)
+                    goals = [round(float(p[0].obs["desired_goal"][0]), 3) for p, *_ in paths]
+                    self.assertCountEqual(goals, [.112, .14])
+                    self.assertTrue(all(t.episode_step < 28 for p, *_ in paths for t in p))
+
+    def test_random_fallback_trials_reach_each_valid_goal_even_when_many_candidates_hit_too_early(self):
+        for ending in ("timeout", "place", "no_release", "out_of_workspace_at_loss", "short_first_hit_at_loss"):
+            with self.subTest(ending=ending):
+                source = carry_at(.025, .045, .055, .063, .072, .085, .112, .14)
+                if ending.endswith("_at_loss"):
+                    last = .16 if ending == "out_of_workspace_at_loss" else .063
+                    source = carry_at(.025, .045, .055, .063, .072, .085, .112, .14, last)
+                    source.append((source[-1][2], np.zeros(4, dtype=np.float32), frame(.145, 10, held=False)))
+                elif ending in ("timeout", "place"):
+                    source[-1][2].update(_terminated=True, _place_event=ending == "place")
+                goals = set()
+                for seed in range(32):
+                    (path, _, _, _), = future_place_paths(source, np.random.default_rng(seed))
+                    goals.add(round(float(path[0].obs["desired_goal"][0]), 3))
+                self.assertEqual(goals, {.112, .14})
+
+    def test_first_hit_can_equal_five_cm_but_goal_must_exceed_it(self):
+        source = carry_at(.05, .09)
+        for coordinate, (_, _, after) in zip((.05, .09), source):
+            point = after["_carry_substeps"][0][1]
+            point["achieved_goal"] = np.array([coordinate, 0., .05], dtype=np.float64)
+        source[0][0]["achieved_goal"] = np.array([0., 0., .05], dtype=np.float64)
+        (path, _, _, _), = future_place_paths(source, np.random.default_rng(7), max_goals=5)
+        self.assertEqual(path[-1].next_obs["achieved_goal"][0], .05)
+        self.assertEqual(path[0].obs["desired_goal"][0], .09)
 
     def test_usable_carry_precedes_release_and_report_counts_only_admitted_stages(self):
         source = donor()
@@ -278,6 +342,8 @@ class FutureHindsightTests(unittest.TestCase):
             self.assertTrue(report["source_hold_closed_selected"])
             self.assertEqual(item["source_grasp_step"], 1)
             self.assertEqual(item["source_carry_start_step"], 2)
+            self.assertAlmostEqual(item["goal_displacement_m"], .11)
+            self.assertAlmostEqual(item["first_hit_displacement_m"], .068)
             self.assertEqual(counts["her_sources_with_output"], 1)
             self.assertEqual(counts["her_sources_without_output"], 0)
             self.assertEqual(counts["her_ppo_grasped_trajectories"], 0)

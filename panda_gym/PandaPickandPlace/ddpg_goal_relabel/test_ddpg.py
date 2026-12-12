@@ -175,10 +175,11 @@ class ReplayTests(unittest.TestCase):
     def test_per_runs_from_first_update_and_her_generation_stops_at_cutoff(self):
         terminal = grasp_path("place")[-1]
         for obs in (terminal.obs, terminal.next_obs):
-            obs["desired_goal"][0] = .052
-        terminal.next_obs["observation"][[0, 7]] = .006
-        terminal.next_obs["achieved_goal"][0] = .006
-        terminal.action[0] = .12
+            obs["desired_goal"][:2] = .074
+        # This first hit is inside the goal radius and over 5 cm from the carry start.
+        terminal.next_obs["observation"][[0, 1, 7, 8]] = .04
+        terminal.next_obs["achieved_goal"][:2] = .04
+        terminal.action[:2] = .8
         for limit, fraction, admitted in ((0, .25, 0), (1, .25, 1), (1, .001, 0)):
             with self.subTest(limit=limit, fraction=fraction), tempfile.TemporaryDirectory() as tmp:
                 # Supply the same verified candidate each time the generator is called,

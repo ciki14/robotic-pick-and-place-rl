@@ -1,4 +1,4 @@
-"""Train Panda DDPG with physical pick demonstrations and future-goal HER for place."""
+"""Train Panda with natural resets, open-jaw approach demonstrations and real-carry HER."""
 
 import argparse
 import json
@@ -19,7 +19,7 @@ if str(HERE.parent) not in sys.path:
 
 from ddpg_goal_relabel.agent import DDPG, OUNoise
 from ddpg_goal_relabel.hindsight import finish_ddpg_hindsight, pick_jitter_stats, stage_keep_probabilities
-from ddpg_goal_relabel.pick_demo import scripted_pick_action
+from ddpg_goal_relabel.pick_demo import ready_for_handoff, scripted_approach_action, scripted_pick_action
 from ddpg_goal_relabel.pick_motion import (DEFAULT_JITTER_MAX_NET_RATIO, DEFAULT_JITTER_MIN_EXCURSION,
                                            DEFAULT_JITTER_WINDOW_STEPS)
 from ddpg_goal_relabel.replay import DEFAULT_MAX_HER_FRACTION, ReplayBuffer
@@ -30,8 +30,8 @@ from goal_relabel_trial.reward_rules import DEFAULT_RELEASE_PENALTY_MODE, Reward
 from goal_relabel_trial.synthetic import HER_OBJECT_START
 from goal_relabel_trial.train import (
     DEFAULT_EPISODE_HORIZON, HER_METRICS,
-    HER_STAGE_DEFINITIONS, HIDDEN_SIZES, INPUT_LAYOUT, STATE_DIM, Scene, add_aligned_start_args, donor_frame,
-    encode, finish_hindsight, training_start, write_json,
+    HER_STAGE_DEFINITIONS, HIDDEN_SIZES, INPUT_LAYOUT, STATE_DIM, Scene, donor_frame,
+    aligned_probability, encode, finish_hindsight, training_start, write_json,
 )
 from goal_relabel_trial.training_resume import (
     capture_rng, interrupted, load_resume, log_offset, open_run_log, parse_run_args,
@@ -43,9 +43,9 @@ MAX_TRAINING_STEPS = 409600
 # Editable training defaults. The CLI and the notebook accept the same keys.
 DEFAULTS = {
     "reward": "sparse", "head_geometry": "both",
-    "pick_demo_probability": 0.1, "pick_demo_max_grasps": 10,
+    "pick_demo_probability": 1.0, "pick_demo_max_grasps": None,
     "aligned_start_probability": 0.5, "aligned_start_anneal_episodes": 500,
-    "aligned_hold_closed_probability": 0.5,  # Per verified aligned reset, after a real grasp.
+    "aligned_hold_closed_probability": 0.5,  # Per confirmed policy grasp after an approach.
     "synthetic": True, "her_keep_probability": 1.0, "her_generation_episodes": HER_GENERATION_EPISODES,
     "her_pick_keep_probability": 1.0, "her_place_keep_probability": 1.0,
     "her_pick_generation_episodes": None, "her_place_generation_episodes": None,
@@ -68,11 +68,13 @@ DEFAULTS = {
 RLFD_STRATEGY = "rlfd_pick_future_place"
 PICK_HER_STRATEGY = "pick_prefix_future_place"
 ALIGNED_RLFD_STRATEGY = "aligned_rlfd_pick_future_place"
+APPROACH_STRATEGY = "open_approach_policy_grasp_future_place"
+DEFAULT_STRATEGY = APPROACH_STRATEGY
 
 
 def select_pick_demo(seed, completed, successes, probability, max_grasps):
     """Draw once per real episode, independently of the scene, actor, noise and replay RNGs."""
-    return successes < max_grasps and probability > 0 and (
+    return (max_grasps is None or successes < max_grasps) and probability > 0 and (
         probability == 1 or np.random.default_rng([seed, completed, 92431]).random() < probability)
 
 
@@ -84,7 +86,9 @@ def begin_collection_episode(env, args, run, strategy, *, scene=None, saved_scen
     # Historical RLfD selected demos before reset and forced them onto natural starts.
     historical_demo = strategy == RLFD_STRATEGY and (
         saved_scene.get("start_kind") == "demo" if saved_scene is not None else draw_demo())
-    alignment = 0.0 if historical_demo else args.aligned_start_probability
+    approach = strategy == APPROACH_STRATEGY
+    # The approach is executed by env.step, never by installing a pregrasp pose.
+    alignment = 0.0 if historical_demo or approach else args.aligned_start_probability
     if scene is None:
         scene = Scene(env, args.seed, 1, aligned_start_probability=alignment,
                       aligned_start_anneal_episodes=args.aligned_start_anneal_episodes)
@@ -99,6 +103,25 @@ def begin_collection_episode(env, args, run, strategy, *, scene=None, saved_scen
         # Restore the actual episode selection even if the grasp budget has since been met.
         restore_scene(scene, saved_scene)
         scene.pick_demo_selected = saved_scene.get("pick_demo_selected", historical_demo)
+        if approach:
+            return scene
+    elif approach:
+        probability = aligned_probability(run.episodes, args.aligned_start_probability,
+                                          args.aligned_start_anneal_episodes)
+        # Older command lines can optionally limit assistance. A single draw starts
+        # the physical approach and its policy handoff together.
+        if args.pick_demo_max_grasps is not None and run.aligned_policy["grasped"] >= args.pick_demo_max_grasps:
+            probability = 0.0
+        scene.start_probability = probability * args.pick_demo_probability
+        scene.alignment_requested = np.random.default_rng([scene.seed, 73251]).random() < scene.start_probability
+        scene.pick_demo_selected = scene.alignment_requested
+        scene.approach_active = scene.pick_demo_selected
+        scene.handoff_step = None
+        scene.hold_closed_selected = False
+        scene.force_hold_active = False
+        if scene.pick_demo_selected:
+            scene.start_kind = "assisted"
+        return scene
     else:
         scene.pick_demo_selected = historical_demo or (
             strategy == ALIGNED_RLFD_STRATEGY and scene.start_kind == "aligned" and draw_demo())
@@ -113,8 +136,27 @@ def select_hold_closed(scene, probability):
         probability == 1 or np.random.default_rng([scene.seed, 68412]).random() < probability)
 
 
+def update_assistance(scene, action, obs, info, scripted, hold_probability):
+    """Advance the open approach and latch assistance only on a new, real policy grasp."""
+    if scripted:
+        if info["collision"]:
+            scene.approach_active = False
+        elif not info.get("timeout") and ready_for_handoff(obs):
+            scene.approach_active = False
+            scene.handoff_step = scene.demo_steps
+        return
+    if not obs["holding"][0] or info["drop_event"]:
+        scene.force_hold_active = False
+    if (scene.handoff_step is not None and action[3] < 0 and info["grasp_event"]
+            and obs["holding"][0] and not info["drop_event"]):
+        rng = np.random.default_rng([scene.seed, scene.grasp_events, 68412])
+        scene.force_hold_active = rng.random() < hold_probability
+        scene.hold_closed_selected |= scene.force_hold_active
+
+
 def collection_action(scene, policy_action):
-    if not (scene.hold_closed_selected and scene.legal_grasp and scene.obs["holding"][0]):
+    enabled = getattr(scene, "force_hold_active", scene.hold_closed_selected)
+    if not (enabled and scene.legal_grasp and scene.obs["holding"][0]):
         return policy_action, False
     robot = scene.obs["observation"]
     action = policy_action.copy()
@@ -172,7 +214,7 @@ def episode_totals():
 
 def demo_totals(run):
     return {"demo_totals": run.demo, "aligned_policy_totals": run.aligned_policy,
-            "pick_demo_attempts": run.pick_demo_attempts,
+            "pick_demo_attempts": run.pick_demo_attempts, "approach_handoffs": run.approach_handoffs,
             "pick_demo_successes": run.pick_demo_successes, "pick_demo_steps": run.pick_demo_steps,
             "total_demo_draws": run.total_demo_draws}
 
@@ -194,7 +236,8 @@ class TrainingProgress:
     aligned_policy: dict = field(default_factory=episode_totals)
     demo: dict = field(default_factory=episode_totals)
     pick_demo_attempts: int = 0
-    pick_demo_successes: int = 0
+    pick_demo_successes: int = 0  # Grasp demonstrations in historical runs only.
+    approach_handoffs: int = 0
     pick_demo_steps: int = 0
     episode_demo_draws: int = 0
     total_demo_draws: int = 0
@@ -231,10 +274,11 @@ def train(args):
     args.weights = RewardWeights(**{f.name: getattr(args, "weight_" + f.name) for f in fields(RewardWeights)})
     env_id = "PandaPickAndPlaceDense-v3" if args.reward == "dense" else "PandaPickAndPlace-v3"
     saved = load_resume(args.out, "DDPG") if args.resume else None
-    her_strategy = saved.get("her_strategy", "legacy") if saved is not None else ALIGNED_RLFD_STRATEGY
-    if her_strategy not in ("legacy", PICK_HER_STRATEGY, RLFD_STRATEGY, ALIGNED_RLFD_STRATEGY):
+    her_strategy = saved.get("her_strategy", "legacy") if saved is not None else DEFAULT_STRATEGY
+    approach = her_strategy == APPROACH_STRATEGY
+    if her_strategy not in ("legacy", PICK_HER_STRATEGY, RLFD_STRATEGY, ALIGNED_RLFD_STRATEGY, APPROACH_STRATEGY):
         raise ValueError(f"Unknown DDPG checkpoint HER strategy {her_strategy!r}")
-    use_demos = her_strategy in (RLFD_STRATEGY, ALIGNED_RLFD_STRATEGY)
+    use_demos = approach or her_strategy in (RLFD_STRATEGY, ALIGNED_RLFD_STRATEGY)
     real_future = her_strategy != "legacy"
     config = {
         **{k: v for k, v in vars(args).items() if k != "resume"}, "out": str(args.out),
@@ -263,8 +307,13 @@ def train(args):
     if use_demos:
         config = {k: v for k, v in config.items() if not k.startswith("her_pick_")}
         config["her_schedule"] = "Only real continuous carries are eligible for future-goal place HER."
-        config["pick_demo_eligibility"] = "verified_aligned" if her_strategy == ALIGNED_RLFD_STRATEGY else "natural"
-        config["pick_training"] = "Real transitions from policy actions and scripted grasps, using the DDPG objective."
+        if approach:
+            config["training_start"] = "natural_reset"
+            config["pick_demo_eligibility"] = "annealed_open_approach"
+            config["pick_training"] = "RLfD moves open jaws to a pregrasp. The policy controls the first closure."
+        else:
+            config["pick_demo_eligibility"] = "verified_aligned" if her_strategy == ALIGNED_RLFD_STRATEGY else "natural"
+            config["pick_training"] = "Real transitions from policy actions and scripted grasps, using the DDPG objective."
     else:
         config["pick_demo_probability"] = 0.0
     run = TrainingProgress(**saved["progress"]) if saved is not None else TrainingProgress()
@@ -286,7 +335,12 @@ def train(args):
         save_checkpoint(args.out / "initial.pt", agent, 0, 0, args.episode_horizon, her_strategy)
     print(f"DDPG on {torch.cuda.get_device_name(device)} ({device}), {run.steps}/{args.steps} steps in {args.out}",
           flush=True)
-    if use_demos:
+    if approach:
+        print("Natural resets. RLfD opens and approaches, then the policy controls grasping. "
+              f"Initial assistance probability {args.aligned_start_probability * args.pick_demo_probability:g}, "
+              f"annealed over {args.aligned_start_anneal_episodes} episodes. "
+              f"Hold on confirmed assisted grasps {args.aligned_hold_closed_probability:g}.", flush=True)
+    elif use_demos:
         eligibility = "per verified aligned reset" if her_strategy == ALIGNED_RLFD_STRATEGY else "per real episode"
         print(f"Physical RLfD pick attempts with probability {args.pick_demo_probability:g} {eligibility}, "
               f"up to {args.pick_demo_max_grasps} confirmed scripted grasps. "
@@ -347,9 +401,10 @@ def train(args):
                 if keep > 0:
                     before = donor_frame(env, scene.obs)
                 state = encode(scene.obs, head_geometry=args.head_geometry)
-                scripted = scene.pick_demo_selected and not scene.demo_grasped
+                scripted = scene.approach_active if approach else scene.pick_demo_selected and not scene.demo_grasped
                 if scripted:
-                    action, forced = scripted_pick_action(scene.obs), False
+                    action = scripted_approach_action(scene.obs) if approach else scripted_pick_action(scene.obs)
+                    forced = False
                 else:
                     action, forced = collection_action(scene, agent.act(state, noise.sample()))
                 obs, reward, terminated, truncated, info = env.step(action)
@@ -357,7 +412,7 @@ def train(args):
                     run.pick_demo_attempts += int(scene.demo_steps == 0)
                     run.pick_demo_steps += 1
                     scene.demo_steps += 1
-                    if info["grasp_event"] and obs["holding"][0]:
+                    if not approach and info["grasp_event"] and obs["holding"][0]:
                         scene.demo_grasped = True
                         run.pick_demo_successes += 1
                 run.episode_forced_hold_steps += int(forced)
@@ -368,6 +423,10 @@ def train(args):
                     time.sleep(max(0.0, last_frame + info["step_duration"] - time.monotonic()))
                     last_frame = time.monotonic()
                 grasp_success = scene.record_events(obs, info)
+                if approach:
+                    update_assistance(scene, action, obs, info, scripted, args.aligned_hold_closed_probability)
+                    if scripted and scene.handoff_step is not None:
+                        run.approach_handoffs += 1
                 run.grasp_events += int(info["grasp_event"])
                 run.drop_events += int(info.get("drop_event_count", info["drop_event"]))
                 run.pick_collisions += int(info["pick_collision"])
@@ -387,7 +446,7 @@ def train(args):
                     if real_future:
                         run.her_transitions += finish_ddpg_hindsight(
                             scene, run.steps, args, run.counts, her_log, episode_number=run.episodes,
-                            pick_keep=pick_keep, place_keep=place_keep, replay=replay)
+                            pick_keep=pick_keep, place_keep=place_keep, replay=replay, measured_place_goal=approach)
                     else:
                         paths = []
                         finish_hindsight(scene, run.steps, args, paths, run.counts, her_log, episode_number=run.episodes,
@@ -408,9 +467,15 @@ def train(args):
                 if ended:
                     events = {"reached": bool(scene.reached), "contacted": bool(scene.contacted),
                               "grasped": scene.legal_grasp, "lifted": bool(scene.lifted), "placed": bool(info["place_event"])}
-                    groups = [getattr(run, scene.start_kind)]
-                    if scene.start_kind == "aligned":
-                        groups.append(run.demo if scene.pick_demo_selected else run.aligned_policy)
+                    if approach and scene.pick_demo_selected:
+                        # The script never closes. Attribute subsequent grasps only to the policy.
+                        run.demo["episodes"] += 1
+                        run.demo["reached"] += int(scene.handoff_step is not None)
+                        groups = [run.aligned, run.aligned_policy] if scene.handoff_step is not None else []
+                    else:
+                        groups = [getattr(run, scene.start_kind)]
+                        if scene.start_kind == "aligned":
+                            groups.append(run.demo if scene.pick_demo_selected else run.aligned_policy)
                     for totals in groups:
                         totals["episodes"] += 1
                         for name, occurred in events.items():
@@ -437,8 +502,15 @@ def train(args):
                            "elapsed_s": round(time.monotonic() - start_time, 2)}
                     if real_future:
                         row.update(her_pick_keep_probability=pick_keep, her_place_keep_probability=place_keep)
+                    if approach:
+                        row["handoff_step"] = scene.handoff_step
                     progress.write(json.dumps(row, allow_nan=False) + "\n")
-                    if use_demos:
+                    if approach:
+                        source_summary = (f"RLfD handoffs/attempts {run.approach_handoffs}/{run.pick_demo_attempts}, "
+                                          f"approach steps {run.pick_demo_steps}, in buffer {replay.demo_size}, "
+                                          f"sampled this episode {run.episode_demo_draws}, "
+                                          f"future-place HER transitions {row['her_future_place_transitions']}, ")
+                    elif use_demos:
                         source_summary = (f"demo episodes grasps/places/episodes "
                                           f"{run.demo['grasped']}/{run.demo['placed']}/{run.demo['episodes']}, "
                                           f"RLfD pick grasps/attempts {run.pick_demo_successes}/{run.pick_demo_attempts}, "
@@ -496,13 +568,16 @@ def train(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reward", choices=("sparse", "dense"))
-    add_aligned_start_args(parser)
+    parser.add_argument("--aligned-start-probability", type=float,
+                        help="Initial probability of a physical open-jaw approach from natural reset.")
+    parser.add_argument("--aligned-start-anneal-episodes", type=int,
+                        help="Completed real episodes until approach assistance falls to zero. 0 disables it.")
     parser.add_argument("--pick-demo-probability", type=float,
-                        help="Probability of scripting the pick after a verified aligned reset.")
+                        help="Optional multiplier for the annealed approach probability (default 1).")
     parser.add_argument("--pick-demo-max-grasps", type=int,
-                        help="Stop scripted picks after this many physics-confirmed demonstration grasps (0 disables).")
+                        help="Optional cap on assisted episodes with a confirmed policy grasp. 0 disables assistance.")
     parser.add_argument("--aligned-hold-closed-probability", type=float,
-                        help="Chance per aligned start to keep the jaws closing while a real grasp is held.")
+                        help="Chance per physical policy grasp after handoff to keep closing until release.")
     parser.add_argument("--protect-her-buffer", "--protect-her", action=argparse.BooleanOptionalAction,
                         help="Require a new verified HER path or real grasp to evict a HER path at capacity.")
     parser.add_argument("--protect-demo-buffer", action=argparse.BooleanOptionalAction,
@@ -561,7 +636,8 @@ def main(argv=None):
     parser.set_defaults(**DEFAULTS, release_penalty_mode=DEFAULT_RELEASE_PENALTY_MODE)
     argv = sys.argv[1:] if argv is None else argv
     args = parse_run_args(parser, argv or ["--render"], "DDPG")
-    if not 0 <= args.pick_demo_probability <= 1 or args.pick_demo_max_grasps < 0:
+    if (not 0 <= args.pick_demo_probability <= 1
+            or (args.pick_demo_max_grasps is not None and args.pick_demo_max_grasps < 0)):
         parser.error("Use --pick-demo-probability in [0, 1] and a nonnegative --pick-demo-max-grasps.")
     if (not 0 <= args.aligned_start_probability <= 1 or not 0 <= args.aligned_hold_closed_probability <= 1
             or args.aligned_start_anneal_episodes < 0):

@@ -12,7 +12,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ddpg_goal_relabel.agent import DDPG
-from ddpg_goal_relabel.train import collection_action, main, select_hold_closed
+from ddpg_goal_relabel.train import collection_action, main, select_hold_closed, update_assistance
 from goal_relabel_trial.action_bounds import action_bounds
 from goal_relabel_trial.training_resume import load_resume, save_resume
 
@@ -47,8 +47,27 @@ class CollectionTests(unittest.TestCase):
                 np.testing.assert_array_equal(action, policy)
         self.assertAlmostEqual(policy[3], .15, places=6)
 
+    def test_new_hold_is_armed_by_a_post_handoff_policy_grasp_and_clears_on_release(self):
+        scene = SimpleNamespace(seed=42, grasp_events=1, handoff_step=None, hold_closed_selected=False,
+                                force_hold_active=False)
+        obs = {"holding": [True]}
+        grasp = {"grasp_event": True, "drop_event": False}
+        close = np.array([0., 0., 0., -.2])
+        update_assistance(scene, close, obs, grasp, False, 1.)
+        self.assertFalse(scene.force_hold_active)
+        scene.handoff_step = 9
+        for action, event, probability in ((-close, grasp, 1.), (close, {**grasp, "grasp_event": False}, 1.),
+                                           (close, grasp, 0.)):
+            update_assistance(scene, action, obs, event, False, probability)
+            self.assertFalse(scene.force_hold_active)
+        update_assistance(scene, close, obs, grasp, False, 1.)
+        self.assertTrue(scene.force_hold_active)
+        update_assistance(scene, close, {"holding": [False]}, {"grasp_event": False, "drop_event": True}, False, 1.)
+        self.assertFalse(scene.force_hold_active)
+        self.assertTrue(scene.hold_closed_selected)  # Episode statistics retain the earlier selection.
+
     @unittest.skipUnless(torch.cuda.is_available(), "DDPG collector integration requires CUDA")
-    def test_executed_commands_and_carry_substeps_survive_mid_grasp_resume(self):
+    def test_open_approach_and_postgrasp_hold_survive_resume(self):
         def request_open_while_lifting(agent, state, noise):
             lo, hi = action_bounds(torch.from_numpy(state))
             action = np.zeros(4, dtype=np.float32)
@@ -61,33 +80,57 @@ class CollectionTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(DDPG, "act", request_open_while_lifting):
             baseline, restored, free = [Path(tmp) / s for s in ("baseline", "restored", "free")]
-            options = ["--seed", "7", "--aligned-start-probability", "1", "--batch-size", "16",
-                       "--pick-demo-probability", "0",
-                       "--buffer-size", "32", "--her-generation-episodes", "0", "--episode-horizon", "7",
+            horizon, check_step = 24, 15
+            options = ["--seed", "42", "--aligned-start-probability", "1", "--batch-size", "4",
+                       "--pick-demo-probability", "1", "--device", "cuda:0",
+                       "--buffer-size", "64", "--her-generation-episodes", "0", "--episode-horizon", str(horizon),
                        "--max-her-fraction", ".8", "--her-pick-keep-probability", "0",
                        "--her-place-generation-episodes", "1"]
-            for path, chance, steps in ((baseline, 1, 4), (restored, 1, 2), (free, 0, 4)):
+            for path, chance, steps in ((baseline, 1, check_step), (restored, 1, 4), (free, 0, check_step)):
                 main(["--out", str(path), "--steps", str(steps), "--aligned-hold-closed-probability", str(chance),
                       *options])
-            main(["--resume", str(restored), "--steps", "4"])
             expected = load_resume(baseline, "DDPG")
-            resumed = load_resume(restored, "DDPG")
             unforced = load_resume(free, "DDPG")
-            self.assertEqual(expected["scene"]["start_kind"], "aligned")
-            self.assertEqual(expected["progress"]["forced_hold_steps"], 3)
+            handoff = expected["scene"]["handoff_step"]  # Number of open scripted steps before the policy closes.
+            self.assertGreater(handoff, 4)
+            self.assertLess(handoff + 1, check_step)
+            during_approach = load_resume(restored, "DDPG")
+            self.assertTrue(during_approach["scene"]["approach_active"])
+            self.assertIsNone(during_approach["scene"]["handoff_step"])
+            self.assertFalse(during_approach["scene"]["hold_closed_selected"])
+            self.assertTrue(np.all(during_approach["replay"]["columns"][1][:, 3] >= 0.))
+            main(["--resume", str(restored), "--steps", str(handoff + 1)])
+            just_grasped = load_resume(restored, "DDPG")
+            self.assertEqual(just_grasped["scene"]["handoff_step"], handoff)
+            self.assertFalse(just_grasped["scene"]["approach_active"])
+            self.assertTrue(just_grasped["scene"]["force_hold_active"])
+            self.assertTrue(just_grasped["scene"]["obs"]["holding"][0])
+            self.assertEqual(just_grasped["progress"]["forced_hold_steps"], 0)
+            self.assertEqual(len(just_grasped["replay"]["demo_slots"]), handoff)
+            self.assertLess(just_grasped["scene"]["resume_actions"][handoff][3], 0.)
+            main(["--resume", str(restored), "--steps", str(check_step)])
+            resumed = load_resume(restored, "DDPG")
+            self.assertEqual(expected["scene"]["start_kind"], "assisted")
+            self.assertEqual(expected["progress"]["forced_hold_steps"], check_step - handoff - 1)
             self.assertEqual(unforced["progress"]["forced_hold_steps"], 0)
-            self.assertGreater(unforced["scene"]["resume_actions"][1][3], 0.)
-            self.assertLess(expected["scene"]["resume_actions"][1][3], 0.)
-            np.testing.assert_array_equal(expected["scene"]["resume_actions"][1][:3],
-                                          unforced["scene"]["resume_actions"][1][:3])
+            self.assertFalse(unforced["scene"]["hold_closed_selected"])
+            first_carry = handoff + 1
+            self.assertGreater(unforced["scene"]["resume_actions"][first_carry][3], 0.)
+            self.assertLess(expected["scene"]["resume_actions"][first_carry][3], 0.)
+            np.testing.assert_array_equal(expected["scene"]["resume_actions"][first_carry][:3],
+                                          unforced["scene"]["resume_actions"][first_carry][:3])
             for column, duplicate in zip(expected["replay"]["columns"], resumed["replay"]["columns"]):
                 np.testing.assert_array_equal(column, duplicate)
+            for name in ("real_fifo", "demo_slots", "priorities"):
+                np.testing.assert_array_equal(expected["replay"][name], resumed["replay"][name])
+            for name in ("actor", "critic", "target_actor", "target_critic"):
+                torch.testing.assert_close(expected["agent"][name], resumed["agent"][name], rtol=0., atol=0.)
             np.testing.assert_array_equal(resumed["replay"]["columns"][1], resumed["scene"]["resume_actions"])
             for (start, action, end), (other_start, other_action, other_end) in zip(
                     expected["scene"]["episode"], resumed["scene"]["episode"]):
                 self.assertNotIn("_carry_substeps", start)
                 np.testing.assert_array_equal(start["episode_progress"], other_start["episode_progress"])
-                self.assertAlmostEqual(float(end["episode_progress"][0]) - float(start["episode_progress"][0]), 1 / 7)
+                self.assertAlmostEqual(float(end["episode_progress"][0]) - float(start["episode_progress"][0]), 1 / horizon)
                 np.testing.assert_array_equal(action, other_action)
                 self.assertEqual(bool(start["holding"][0]), bool(end["_carry_substeps"]))
                 self.assertEqual(len(end["_carry_substeps"]), len(other_end["_carry_substeps"]))
@@ -98,9 +141,9 @@ class CollectionTests(unittest.TestCase):
                         np.testing.assert_array_equal(obs[key], other_obs[key])
             self.assertEqual(json.loads((baseline / "status.json").read_text()),
                              json.loads((restored / "status.json").read_text()))
-            main(["--resume", str(restored), "--steps", "7"])
+            main(["--resume", str(restored), "--steps", str(horizon)])
             report = json.loads((restored / "her_episodes.jsonl").read_text())
-            self.assertEqual(report["source_steps"], 7)
+            self.assertEqual(report["source_steps"], horizon)
             self.assertTrue(report["source_hold_closed_selected"])
             self.assertEqual((report["pick_keep_probability"], report["place_keep_probability"]), (0., 1.))
             placed = [path for path in report["trajectories"]
@@ -108,10 +151,10 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual(len(placed), 1)
             self.assertTrue(placed[0]["place"])
             no_place = Path(tmp) / "no_place"
-            main(["--out", str(no_place), "--steps", "4", "--seed", "7", "--batch-size", "16",
+            main(["--out", str(no_place), "--steps", str(handoff + 1), "--seed", "42", "--batch-size", "16",
                   "--buffer-size", "32", "--aligned-start-probability", "1", "--aligned-hold-closed-probability", "1",
                   "--her-pick-keep-probability", "0", "--her-place-keep-probability", "0",
-                  "--pick-demo-probability", "0"])
+                  "--pick-demo-probability", "1"])
             snapshot = load_resume(no_place, "DDPG")
             self.assertTrue(snapshot["scene"]["obs"]["holding"][0])
             self.assertEqual(snapshot["scene"]["episode"], [])
