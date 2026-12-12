@@ -6,6 +6,7 @@ from functools import partial
 import numpy as np
 
 from ddpg_goal_relabel.pick_motion import has_pick_jitter
+from ddpg_goal_relabel.reporting import future_place_totals
 from goal_relabel_trial.reward_rules import DEFAULT_WEIGHTS, reward_for_step
 from goal_relabel_trial.synthetic import GOAL_HEIGHT_RANGE, GOAL_RADIUS, SPAWN_HALF_SIDE, SyntheticTransition, generate
 from goal_relabel_trial.train import hindsight_episode_report, record_hindsight, record_skipped_hindsight
@@ -165,11 +166,14 @@ def finish_ddpg_hindsight(scene, completed, args, counts, log, *, episode_number
                           measured_place_goal=True):
     """Apply the DDPG generation cutoff and quota to each complete pick or real-carry path."""
     demo_selected = getattr(scene, "pick_demo_selected", getattr(scene, "start_kind", None) == "demo")
+    previous_place_counts = future_place_totals(counts)
+    counts.update(previous_place_counts)
     if not (pick_keep or place_keep):
         record_skipped_hindsight(scene, completed, episode_number, counts, log,
                                  source_pick_demo_selected=demo_selected,
                                  pick_keep_probability=pick_keep, place_keep_probability=place_keep,
-                                 her_pick_prefix_trajectories=0, her_pick_prefix_transitions=0, **pick_jitter_stats())
+                                 her_pick_prefix_trajectories=0, her_pick_prefix_transitions=0,
+                                 **dict.fromkeys(previous_place_counts, 0), **pick_jitter_stats())
         return 0
     pick_seed, select_seed, future_seed = np.random.SeedSequence(scene.seed).spawn(3)
     selector = np.random.default_rng(select_seed)
@@ -222,6 +226,7 @@ def finish_ddpg_hindsight(scene, completed, args, counts, log, *, episode_number
                                       max_goals=args.her_future_goals_per_carry,
                                       measured_place_goal=measured_place_goal) if place_keep else ())
     for path, grasp_step, goal_step, goal_time in future_paths:
+        counts["her_future_place_generated"] += 1
         stages = _future_stage_steps(path)
         cap_rejections = replay.her_paths_rejected_by_cap
         if place_keep < 1 and selector.random() >= place_keep:
@@ -241,8 +246,8 @@ def finish_ddpg_hindsight(scene, completed, args, counts, log, *, episode_number
             counts["her_trajectories"] += 1
             counts["fake_place"] += len(path)
             counts["fake_place_success"] += 1
-            counts["her_future_place_transitions"] = counts.get("her_future_place_transitions", 0) + len(path)
-            counts["her_future_place_trajectories"] = counts.get("her_future_place_trajectories", 0) + 1
+            counts["her_future_place_transitions"] += len(path)
+            counts["her_future_place_trajectories"] += 1
             for stage in stages:
                 counts[f"her_ppo_{stage}_trajectories"] += 1
         counts["her_eligible_trajectories"] += 1
@@ -253,7 +258,6 @@ def finish_ddpg_hindsight(scene, completed, args, counts, log, *, episode_number
             has_output = True
         if report is not None:
             first, last = path[0].obs, path[-1]
-            report["generated"] = True
             key = {"admitted": "training_trajectories", "schedule": "schedule_skipped",
                    "buffer_quota": "replay_quota_skipped"}[admission]
             report[key] += 1
@@ -271,5 +275,7 @@ def finish_ddpg_hindsight(scene, completed, args, counts, log, *, episode_number
                 "grasp": False, "place": True, "timeout": False, "task_terminated": True,
             })
     if report is not None:
+        report.update({key: counts[key] - previous for key, previous in previous_place_counts.items()})
+        report["generated"] |= bool(report["her_future_place_generated"])
         log.write(json.dumps(report, allow_nan=False) + "\n")
     return written

@@ -350,6 +350,40 @@ class FutureHindsightTests(unittest.TestCase):
             self.assertEqual(counts["her_ppo_placed_trajectories"], int(admit))
             self.assertEqual(written, item["transitions"] if admit else 0)
 
+    def test_future_place_counts_track_generated_paths_before_schedule_and_admission(self):
+        args = SimpleNamespace(**(DEFAULTS | {"weights": DEFAULT_WEIGHTS, "her_future_goals_per_carry": 2}))
+        counts = dict.fromkeys(HER_METRICS, 0)
+        keys = ("her_future_place_generated", "her_future_place_trajectories", "her_future_place_transitions")
+        # A previous checkpoint may already have the admission totals but no generation count.
+        counts.update(her_future_place_trajectories=3, her_future_place_transitions=20)
+        totals = [0, 3, 20]
+        for outcome, keep, fraction, expected in (
+                ("admitted", 1., 1., (2, 2, 8)), ("schedule", .001, 1., (2, 0, 0)),
+                ("buffer_quota", 1., 0., (2, 0, 0)), ("unverified", 1., 1., (2, 0, 0)),
+                ("disabled", 0., 1., (0, 0, 0))):
+            with self.subTest(outcome=outcome):
+                source = carry_at(.025, .045, .066, .085, .112, .14)
+                if outcome == "unverified":
+                    source[0][1][0] = 2.  # Both generated prefixes fail the replay action-bounds check.
+                first = source[0][0]
+                scene = SimpleNamespace(episode=source, episode_start_step=0, seed=18,
+                                        initial_hand=first["observation"][:3], initial_cube=first["achieved_goal"],
+                                        initial_goal=first["desired_goal"], env=SimpleNamespace(episode_steps=len(source)))
+                replay = ReplayBuffer(64, np.random.default_rng(42), max_her_fraction=fraction)
+                log = io.StringIO()
+                written = finish_ddpg_hindsight(scene, len(source), args, counts, log, episode_number=1,
+                                                pick_keep=0., place_keep=keep, replay=replay)
+                report = json.loads(log.getvalue())
+                self.assertEqual(tuple(report[k] for k in keys), expected)
+                totals = [old + value for old, value in zip(totals, expected)]
+                self.assertEqual([counts[k] for k in keys], totals)
+                self.assertEqual((written, replay.her_size), (expected[2], expected[2]))
+                self.assertEqual(report["generated"], bool(expected[0]))
+                if outcome == "unverified":
+                    self.assertEqual(report["rejected_candidates"]["unverified"], 2)
+                elif outcome != "disabled":
+                    self.assertEqual([item["admission"] for item in report["trajectories"]], [outcome] * 2)
+
 
 if __name__ == "__main__":
     unittest.main()

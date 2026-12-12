@@ -212,6 +212,14 @@ class ReplayTests(unittest.TestCase):
                 self.assertEqual(episodes[-1]["her_transitions_added"], admitted)
                 self.assertEqual(episodes[-1]["her_pick_prefix_transitions"], 0)
                 self.assertEqual(episodes[-1]["her_future_place_transitions"], admitted)
+                self.assertEqual(episodes[-1]["her_future_place_generated"], limit)
+                for episode, report in zip(episodes, reports):
+                    for metric in ("her_future_place_generated", "her_future_place_trajectories",
+                                   "her_future_place_transitions"):
+                        self.assertEqual(episode["episode_" + metric], report[metric])
+                self.assertEqual(episodes[0]["episode_her_future_place_generated"], limit)
+                self.assertEqual(episodes[0]["episode_her_future_place_trajectories"], admitted)
+                self.assertEqual(episodes[1]["episode_her_future_place_generated"], 0)
                 self.assertEqual(episodes[-1]["her_draws_this_episode"] > 0, bool(admitted))
                 self.assertEqual(episodes[-1]["her_replay_stages"]["placed"], admitted)
                 self.assertGreater(episodes[0]["updates"], 0)
