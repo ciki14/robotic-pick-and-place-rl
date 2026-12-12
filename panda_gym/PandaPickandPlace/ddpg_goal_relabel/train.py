@@ -388,22 +388,6 @@ def train(args, *, algorithm="DDPG"):
         save_checkpoint(args.out / "initial.pt", agent, 0, 0, args, her_strategy, algorithm)
     print(f"{algorithm} on {torch.cuda.get_device_name(device)} ({device}), {run.steps}/{args.steps} steps in {args.out}",
           flush=True)
-    print(f"Actor time input={args.actor_use_time}, critic time input=True. "
-          f"OU sigma={exploration_sigma(args, run.steps):.4f} at step {run.steps}, "
-          f"final={exploration_sigma(args, args.noise_anneal_steps):g}, "
-          f"anneal steps={args.noise_anneal_steps}.", flush=True)
-    if algorithm == "TD3":
-        print(f"TD3 actor output_activation={agent.actor.output_activation}", flush=True)
-    if approach:
-        print("Natural resets. RLfD opens and approaches, then the policy controls grasping. "
-              f"Initial assistance probability {args.aligned_start_probability * args.pick_demo_probability:g}, "
-              f"annealed over {args.aligned_start_anneal_episodes} episodes. "
-              f"Hold on confirmed assisted grasps {args.aligned_hold_closed_probability:g}.", flush=True)
-    elif use_demos:
-        eligibility = "per verified aligned reset" if her_strategy == ALIGNED_RLFD_STRATEGY else "per real episode"
-        print(f"Physical RLfD pick attempts with probability {args.pick_demo_probability:g} {eligibility}, "
-              f"up to {args.pick_demo_max_grasps} confirmed scripted grasps. "
-              f"Future-goal place HER {'enabled' if args.synthetic else 'disabled'}.", flush=True)
     stages = list(HER_STAGE_DEFINITIONS)
     committed_steps = run.steps
     try:
