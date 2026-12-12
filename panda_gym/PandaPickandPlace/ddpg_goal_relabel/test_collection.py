@@ -14,7 +14,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ddpg_goal_relabel.agent import DDPG
-from ddpg_goal_relabel.reporting import format_episode
+from ddpg_goal_relabel.reporting import count_episode, format_episode, new_group_totals
 from ddpg_goal_relabel.train import collection_action, main, select_hold_closed, update_assistance
 from goal_relabel_trial.action_bounds import action_bounds
 from goal_relabel_trial.contact_environment import ContactTask
@@ -48,22 +48,60 @@ class CollectionTests(unittest.TestCase):
                 self.assertEqual(row["natural_totals"]["collision_episodes"], number)
                 self.assertEqual(row["natural_totals"]["collision_steps"], 3 * number)
                 self.assertEqual(row["aligned_policy_totals"]["collision_episodes"], 0)
+                self.assertEqual(row["episode_group"], "natural")
+                self.assertEqual(row["group_totals"]["natural"]["collision_episodes"], number)
                 self.assertFalse(row["hold_closed_selected"])
                 self.assertEqual(row["episode_her_future_place_generated"], 0)
             lines = output.getvalue().splitlines()
             self.assertEqual(lines[1:], [format_episode(row, 10) for row in rows])
-            self.assertIn("自然超时", lines[-1])
-            self.assertIn("自然 0.0%/0.0% 辅助 --", lines[-1])
+            self.assertIn("natural timeout", lines[-1])
+            self.assertIn("natural[2] 0/2/0 RLfD[0] 0/0/0 forced[0] 0/0/0", lines[-1])
 
-    def test_single_line_rates_use_each_policy_group_as_denominator(self):
+    def test_single_line_reports_episode_counts_by_policy_group(self):
         row = dict(steps=123456, episode=2000, events={"placed": True}, timeout=False,
-                   start_kind="natural", pick_demo_selected=False, noise_sigma=.03,
-                   natural_totals=dict(grasped=75, placed=25, episodes=100),
-                   aligned_policy_totals=dict(grasped=8, placed=5, episodes=10))
-        self.assertEqual(format_episode(row, 1638400),
-                         "[123456/1638400] E2000 自然成功 | 累计抓/放 自然 75.0%/25.0% 辅助 80.0%/50.0% | σ0.030")
-        row.update(pick_demo_selected=True, start_kind="assisted", handoff_step=None, events={"placed": False})
-        self.assertIn("示范未交接", format_episode(row, 1638400))
+                   start_kind="natural", episode_group="natural", pick_demo_selected=False, noise_sigma=.03,
+                   group_totals={
+                       "natural": dict(grasped=75, collision_episodes=12, placed=25, episodes=100),
+                       "rlfd": dict(grasped=8, collision_episodes=2, placed=5, episodes=10),
+                       "forced": dict(grasped=5, collision_episodes=1, placed=3, episodes=5)})
+        line = format_episode(row, 1638400)
+        self.assertEqual(line, "Episode 2000 [123456/1638400] natural placed | "
+                               "grasp/collision/place natural[100] 75/12/25 RLfD[10] 8/2/5 forced[5] 5/1/3 | OU 0.030")
+        self.assertTrue(line.isascii())
+        self.assertEqual(line.splitlines(), [line])
+        self.assertNotIn("%", line)
+
+        row.update(episode_group="rlfd", pick_demo_selected=True, start_kind="assisted",
+                   handoff_step=None, events={"placed": False})
+        del row["noise_sigma"]
+        self.assertIn("RLfD no handoff", format_episode(row, 1638400))
+        row["handoff_step"] = 9
+        self.assertIn("RLfD truncated", format_episode(row, 1638400))
+        row["timeout"] = True
+        self.assertIn("RLfD timeout", format_episode(row, 1638400))
+
+    def test_group_counts_follow_executed_actions_once_per_episode(self):
+        groups = new_group_totals()
+        empty = dict(episodes=0, grasped=0, collision_episodes=0, placed=0)
+        self.assertEqual(groups, {key: empty for key in ("natural", "rlfd", "forced")})
+        cases = [
+            # start, demo, handoff, hold selected, forced steps, collision steps, grasp, place, expected group
+            ("natural", False, None, False, 0, 0, True, True, "natural"),
+            ("natural", False, None, False, 0, 4, False, False, "natural"),
+            ("assisted", True, None, False, 0, 5, False, False, "rlfd"),
+            ("assisted", True, 8, True, 0, 0, True, True, "rlfd"),
+            ("assisted", True, 8, True, 7, 3, True, True, "forced"),
+            ("aligned", False, None, True, 2, 0, True, False, "forced"),
+        ]
+        for start, demo, handoff, selected, forced, collisions, grasp, place, group in cases:
+            row = dict(start_kind=start, pick_demo_selected=demo, handoff_step=handoff,
+                       hold_closed_selected=selected, forced_hold_steps=forced, collision_steps=collisions,
+                       events=dict(grasped=grasp, placed=place))
+            self.assertEqual(count_episode(groups, row), group)
+        self.assertEqual(groups, {
+            "natural": dict(episodes=2, grasped=1, collision_episodes=1, placed=1),
+            "rlfd": dict(episodes=2, grasped=1, collision_episodes=1, placed=1),
+            "forced": dict(episodes=2, grasped=2, collision_episodes=1, placed=1)})
 
     def test_hold_selection_is_per_aligned_episode_and_separate_from_real_grasp(self):
         scene = SimpleNamespace(seed=42, start_kind="aligned")
@@ -200,7 +238,10 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual(row["forced_hold_steps"], horizon - handoff - 1)
             label = format_episode(row, horizon)
             self.assertEqual(len(label.splitlines()), 1)
-            self.assertIn("辅助超时", label)
+            self.assertEqual(row["episode_group"], "forced")
+            self.assertIn("forced timeout", label)
+            self.assertEqual(row["group_totals"]["forced"]["episodes"], 1)
+            self.assertEqual(row["group_totals"]["rlfd"]["episodes"], 0)
             self.assertEqual(row["handoff_step"], handoff)
             self.assertEqual(row["episode_her_future_place_generated"], 1)
             self.assertEqual(row["episode_her_future_place_trajectories"], 1)
@@ -224,7 +265,7 @@ class CollectionTests(unittest.TestCase):
     def test_older_checkpoints_keep_collection_and_reward_rules_on_each_resume(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
-            main(["--out", tmp, "--steps", "1", "--batch-size", "16", "--buffer-size", "32",
+            main(["--out", tmp, "--steps", "6", "--batch-size", "16", "--buffer-size", "32",
                   "--episode-horizon", "5", "--aligned-start-probability", "0",
                   "--aligned-hold-closed-probability", "0", "--weight-pick-collision", "0"])
             config = json.loads((path / "config.json").read_text())
@@ -237,19 +278,31 @@ class CollectionTests(unittest.TestCase):
             checkpoint = load_resume(path, "DDPG")
             del checkpoint["her_strategy"]
             del checkpoint["progress"]["report_counts_from_step"]
+            del checkpoint["progress"]["group_totals"]
+            progress_log = path / "progress.jsonl"
+            first = json.loads(progress_log.read_text(encoding="utf-8"))
+            self.assertEqual(first["episode"], 1)
+            del first["episode_group"], first["group_totals"]
+            old_line = (json.dumps(first) + "\n").encode("utf-8")
+            progress_log.write_bytes(old_line)
+            checkpoint["log_offsets"]["progress"] = len(old_line)
             for group in ("natural", "aligned", "aligned_policy", "demo"):
                 del checkpoint["progress"][group]["collision_episodes"]
                 del checkpoint["progress"][group]["collision_steps"]
             save_resume(path, "DDPG", checkpoint)
             with patch("goal_relabel_trial.train.generate", return_value=[]) as legacy, \
                     patch("ddpg_goal_relabel.train.finish_ddpg_hindsight") as fresh:
-                main(["--resume", tmp, "--steps", "5"])
                 main(["--resume", tmp, "--steps", "10"])
+                main(["--resume", tmp, "--steps", "15"])
             self.assertEqual(legacy.call_count, 2)
             fresh.assert_not_called()
-            last = json.loads((path / "progress.jsonl").read_text().splitlines()[-1])
-            self.assertEqual(last["report_counts_from_step"], 1)
-            self.assertIn("自然超时", format_episode(last, 10))
+            rows = [json.loads(line) for line in progress_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([row["episode"] for row in rows], [1, 2, 3])
+            self.assertEqual([row["group_totals"]["natural"]["episodes"] for row in rows[1:]], [2, 3])
+            last = rows[-1]
+            self.assertEqual(last["report_counts_from_step"], 6)
+            self.assertIn("natural timeout", format_episode(last, 15))
+            self.assertEqual(load_resume(path, "DDPG")["progress"]["group_totals"], last["group_totals"])
             config = json.loads((path / "config.json").read_text())
             self.assertEqual(config["her_strategy"], "legacy")
             self.assertEqual(config["aligned_hold_closed_probability"], 0.)

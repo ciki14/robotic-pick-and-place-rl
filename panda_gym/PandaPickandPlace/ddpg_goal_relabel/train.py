@@ -23,7 +23,9 @@ from ddpg_goal_relabel.pick_demo import ready_for_handoff, scripted_approach_act
 from ddpg_goal_relabel.pick_motion import (DEFAULT_JITTER_MAX_NET_RATIO, DEFAULT_JITTER_MIN_EXCURSION,
                                            DEFAULT_JITTER_WINDOW_STEPS)
 from ddpg_goal_relabel.replay import DEFAULT_MAX_HER_FRACTION, ReplayBuffer
-from ddpg_goal_relabel.reporting import configure_cli_output, count_collisions, format_episode, future_place_totals
+from ddpg_goal_relabel.reporting import (
+    configure_cli_output, count_collisions, count_episode, format_episode, future_place_totals, new_group_totals,
+)
 from goal_relabel_trial.action_bounds import bounds_numpy
 from goal_relabel_trial.object_observation import make_env
 from goal_relabel_trial.relative_geometry import HEAD_GEOMETRY_DIMS
@@ -232,7 +234,7 @@ def episode_totals():
 
 
 def demo_totals(run):
-    return {"demo_totals": run.demo, "aligned_policy_totals": run.aligned_policy,
+    return {"group_totals": run.group_totals, "demo_totals": run.demo, "aligned_policy_totals": run.aligned_policy,
             "pick_demo_attempts": run.pick_demo_attempts, "approach_handoffs": run.approach_handoffs,
             "pick_demo_successes": run.pick_demo_successes, "pick_demo_steps": run.pick_demo_steps,
             "total_demo_draws": run.total_demo_draws}
@@ -254,6 +256,7 @@ class TrainingProgress:
     aligned: dict = field(default_factory=episode_totals)
     aligned_policy: dict = field(default_factory=episode_totals)
     demo: dict = field(default_factory=episode_totals)
+    group_totals: dict = field(default_factory=new_group_totals)
     pick_demo_attempts: int = 0
     pick_demo_successes: int = 0  # Grasp demonstrations in historical runs only.
     approach_handoffs: int = 0
@@ -343,6 +346,7 @@ def train(args):
     else:
         config["pick_demo_probability"] = 0.0
     run = TrainingProgress(**saved["progress"]) if saved is not None else TrainingProgress()
+    rebuild_groups = saved is not None and "group_totals" not in saved["progress"]
     if run.steps > args.steps:
         raise ValueError(f"--max-steps must be at least the {run.steps} steps already saved.")
     if saved is not None:
@@ -381,7 +385,13 @@ def train(args):
                 restore_rng(saved["rng"], device)
                 offsets = saved["log_offsets"]
                 del saved
-            progress = stack.enter_context(open_run_log(args.out / "progress.jsonl", offsets.get("progress")))
+            progress_path = args.out / "progress.jsonl"
+            progress = stack.enter_context(open_run_log(progress_path, offsets.get("progress")))
+            if rebuild_groups:
+                # The log now ends at the committed offset. Recount once for pre-group checkpoints.
+                with progress_path.open(encoding="utf-8") as history:
+                    for line in history:
+                        count_episode(run.group_totals, json.loads(line))
             her_log = (stack.enter_context(open_run_log(args.out / "her_episodes.jsonl", offsets.get("her")))
                        if args.synthetic else None)
             write_json(args.out / "config.json", config)
@@ -543,6 +553,7 @@ def train(args):
                     row.update({f"episode_{name}": row[name] - previous for name, previous in before_future.items()})
                     if approach:
                         row["handoff_step"] = scene.handoff_step
+                    row["episode_group"] = count_episode(run.group_totals, row)
                     progress.write(json.dumps(row, allow_nan=False) + "\n")
                     print(format_episode(row, args.steps), flush=True)
                     run.episode_return, run.her_draws, run.episode_demo_draws = 0.0, 0, 0
