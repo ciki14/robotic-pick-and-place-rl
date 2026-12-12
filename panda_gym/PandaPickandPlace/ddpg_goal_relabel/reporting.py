@@ -3,6 +3,8 @@
 import os
 import sys
 
+from goal_relabel_trial.episode_rates import format_prefix, format_recent
+
 
 FUTURE_PLACE_METRICS = (
     "her_future_place_generated", "her_future_place_trajectories", "her_future_place_transitions",
@@ -76,6 +78,10 @@ def format_episode(row, max_steps):
     outcome = "placed" if row["events"]["placed"] else ("timeout" if row["timeout"] else "truncated")
     if row["episode_group"] == "rlfd" and "handoff_step" in row and row["handoff_step"] is None:
         outcome = "no handoff"
-    noise = f" | OU {row['noise_sigma']:.3f}" if "noise_sigma" in row else ""
-    return (f"Episode {row['episode']} [{row['steps']}/{max_steps}] {source} {outcome} | "
-            f"grasp/collision/place {counts}{noise}")
+    prefix = format_prefix(row["episode"], row["steps"], max_steps)
+    result = f"{source} {outcome}"
+    noise = f"{row['noise_sigma']:.3f}" if "noise_sigma" in row else "--"
+    recent = format_recent(row.get("recent_100"))
+    # Put the variable-width lifetime counts last so they cannot move any separator.
+    return (f"{prefix} {result:<17} | OU {noise:>5}{recent} | "
+            f"grasp/collision/place {counts}")

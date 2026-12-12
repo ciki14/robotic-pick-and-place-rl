@@ -33,6 +33,7 @@ if __package__:
     from .action_bounds import (ARM_STEP_METERS, GRIPPER_STEP_METERS, HER_BOUND_ROUNDOFF, MAX_APERTURE, WORKSPACE_HIGH,
                                 WORKSPACE_LOW, action_bounds, bounds_numpy)
     from .episode_clock import DEFAULT_EPISODE_HORIZON, episode_progress
+    from .episode_rates import RecentEpisodes, format_prefix, format_recent
     from .relative_geometry import HEAD_GEOMETRY_DIMS, relative_head_features
     from .reward_rules import DEFAULT_RELEASE_PENALTY_MODE, DEFAULT_WEIGHTS, LEGACY_RELEASE_PENALTY_MODE, RewardWeights
     from .synthetic import GOAL_RADIUS, HER_OBJECT_START, generate
@@ -42,6 +43,7 @@ else:
     from action_bounds import (ARM_STEP_METERS, GRIPPER_STEP_METERS, HER_BOUND_ROUNDOFF, MAX_APERTURE, WORKSPACE_HIGH,
                                WORKSPACE_LOW, action_bounds, bounds_numpy)
     from episode_clock import DEFAULT_EPISODE_HORIZON, episode_progress
+    from episode_rates import RecentEpisodes, format_prefix, format_recent
     from relative_geometry import HEAD_GEOMETRY_DIMS, relative_head_features
     from reward_rules import DEFAULT_RELEASE_PENALTY_MODE, DEFAULT_WEIGHTS, LEGACY_RELEASE_PENALTY_MODE, RewardWeights
     from synthetic import GOAL_RADIUS, HER_OBJECT_START, generate
