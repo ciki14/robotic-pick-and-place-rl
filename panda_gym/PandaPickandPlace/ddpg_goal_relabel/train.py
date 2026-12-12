@@ -23,6 +23,7 @@ from ddpg_goal_relabel.pick_demo import ready_for_handoff, scripted_approach_act
 from ddpg_goal_relabel.pick_motion import (DEFAULT_JITTER_MAX_NET_RATIO, DEFAULT_JITTER_MIN_EXCURSION,
                                            DEFAULT_JITTER_WINDOW_STEPS)
 from ddpg_goal_relabel.replay import DEFAULT_MAX_HER_FRACTION, ReplayBuffer
+from ddpg_goal_relabel.reporting import configure_cli_output, count_collisions, format_episode, future_place_totals
 from goal_relabel_trial.action_bounds import bounds_numpy
 from goal_relabel_trial.object_observation import make_env
 from goal_relabel_trial.relative_geometry import HEAD_GEOMETRY_DIMS
@@ -209,14 +210,15 @@ def replay_composition(replay):
 
 
 def hindsight_totals(counts):
-    totals = {f"her_{kind}_{measure}": counts.get(f"her_{kind}_{measure}", 0)
-              for kind in ("pick_prefix", "future_place") for measure in ("trajectories", "transitions")}
+    totals = future_place_totals(counts)
+    totals.update({name: counts.get(name, 0) for name in ("her_pick_prefix_trajectories", "her_pick_prefix_transitions")})
     totals.update(pick_jitter_stats(counts.get("her_pick_jitter_checked", 0), counts.get("her_pick_jitter_rejected", 0)))
     return totals
 
 
 def episode_totals():
-    return dict.fromkeys(("episodes", "reached", "contacted", "grasped", "lifted", "placed"), 0)
+    return dict.fromkeys(("episodes", "reached", "contacted", "grasped", "lifted", "placed",
+                          "collision_episodes", "collision_steps"), 0)
 
 
 def demo_totals(run):
@@ -252,6 +254,10 @@ class TrainingProgress:
     drop_events: int = 0
     pick_collisions: int = 0
     episode_pick_collisions: int = 0
+    episode_collision_steps: int = 0
+    episode_demo_collision_steps: int = 0
+    episode_collision_cost: float = 0.0
+    report_counts_from_step: int = 0
     forced_hold_steps: int = 0
     episode_forced_hold_steps: int = 0
     hold_closed_selected_episodes: int = 0
@@ -348,6 +354,11 @@ def train(args, *, algorithm="DDPG"):
             run.aligned_policy = run.aligned.copy()  # Historical demos all used natural starts.
         if "grasp_events" not in saved["progress"]:
             run.event_counts_from_step = run.steps
+        if "report_counts_from_step" not in saved["progress"]:
+            # Old checkpoints counted only pre-grasp collision steps and admitted HER.
+            run.report_counts_from_step = run.steps
+            for totals in (run.natural, run.demo, run.aligned, run.aligned_policy):
+                count_collisions(totals, 0)
         if algorithm == "TD3":
             agent.load_state_dict(saved["agent"])
         else:
@@ -480,6 +491,10 @@ def train(args, *, algorithm="DDPG"):
                 run.drop_events += int(info.get("drop_event_count", info["drop_event"]))
                 run.pick_collisions += int(info["pick_collision"])
                 run.episode_pick_collisions += int(info["pick_collision"])
+                if info["collision"]:
+                    run.episode_collision_steps += 1
+                    run.episode_demo_collision_steps += int(scripted)
+                    run.episode_collision_cost += args.weights.collision + info["pick_collision_cost"]
                 replay.add_real(state, action, reward, encode(obs, head_geometry=args.head_geometry), terminated,
                                 grasp_success=grasp_success, demo=scripted)
                 if keep > 0:
@@ -491,6 +506,7 @@ def train(args, *, algorithm="DDPG"):
                 if ended:
                     run.episodes += 1
                     run.hold_closed_selected_episodes += int(scene.hold_closed_selected)
+                    before_future = future_place_totals(run.counts)
                 if ended and args.synthetic:
                     if real_future:
                         run.her_transitions += finish_ddpg_hindsight(
@@ -518,10 +534,13 @@ def train(args, *, algorithm="DDPG"):
                 if ended:
                     events = {"reached": bool(scene.reached), "contacted": bool(scene.contacted),
                               "grasped": scene.legal_grasp, "lifted": bool(scene.lifted), "placed": bool(info["place_event"])}
+                    collision_steps = run.episode_collision_steps
                     if approach and scene.pick_demo_selected:
                         # The script never closes. Attribute subsequent grasps only to the policy.
                         run.demo["episodes"] += 1
                         run.demo["reached"] += int(scene.handoff_step is not None)
+                        count_collisions(run.demo, run.episode_demo_collision_steps)
+                        collision_steps -= run.episode_demo_collision_steps
                         groups = [run.aligned, run.aligned_policy] if scene.handoff_step is not None else []
                     else:
                         groups = [getattr(run, scene.start_kind)]
@@ -529,6 +548,7 @@ def train(args, *, algorithm="DDPG"):
                             groups.append(run.demo if scene.pick_demo_selected else run.aligned_policy)
                     for totals in groups:
                         totals["episodes"] += 1
+                        count_collisions(totals, collision_steps)
                         for name, occurred in events.items():
                             totals[name] += occurred
                     milestones = {name: run.counts[f"her_ppo_{name}_trajectories"] for name in stages}
@@ -536,6 +556,10 @@ def train(args, *, algorithm="DDPG"):
                            "episode_return": run.episode_return, "timeout": bool(info["timeout"]),
                            **scene.start_log(), "grasp_events": scene.grasp_events, "drop_events": scene.drop_events,
                            "hold_closed_selected": scene.hold_closed_selected, "forced_hold_steps": run.episode_forced_hold_steps,
+                           "forced_hold_executed": run.episode_forced_hold_steps > 0,
+                           "collision_steps": run.episode_collision_steps, "collision_cost": run.episode_collision_cost,
+                           "demo_collision_steps": run.episode_demo_collision_steps,
+                           "report_counts_from_step": run.report_counts_from_step,
                            "total_forced_hold_steps": run.forced_hold_steps, "pick_collisions": run.episode_pick_collisions,
                            "total_pick_collisions": run.pick_collisions,
                            "total_grasp_events": run.grasp_events, "total_drop_events": run.drop_events,
@@ -553,39 +577,15 @@ def train(args, *, algorithm="DDPG"):
                            "elapsed_s": round(time.monotonic() - start_time, 2)}
                     if real_future:
                         row.update(her_pick_keep_probability=pick_keep, her_place_keep_probability=place_keep)
+                    row.update({f"episode_{name}": row[name] - previous for name, previous in before_future.items()})
                     if approach:
                         row["handoff_step"] = scene.handoff_step
                     progress.write(json.dumps(row, allow_nan=False) + "\n")
-                    if approach:
-                        source_summary = (f"RLfD handoffs/attempts {run.approach_handoffs}/{run.pick_demo_attempts}, "
-                                          f"approach steps {run.pick_demo_steps}, in buffer {replay.demo_size}, "
-                                          f"sampled this episode {run.episode_demo_draws}, "
-                                          f"future-place HER transitions {row['her_future_place_transitions']}, ")
-                    elif use_demos:
-                        source_summary = (f"demo episodes grasps/places/episodes "
-                                          f"{run.demo['grasped']}/{run.demo['placed']}/{run.demo['episodes']}, "
-                                          f"RLfD pick grasps/attempts {run.pick_demo_successes}/{run.pick_demo_attempts}, "
-                                          f"demo steps {run.pick_demo_steps}, in buffer {replay.demo_size}, "
-                                          f"sampled this episode {run.episode_demo_draws}, "
-                                          f"future-place HER transitions {row['her_future_place_transitions']}, ")
-                    else:
-                        source_summary = (f"HER replay {'/'.join(stages)} {'/'.join(str(milestones[s]) for s in stages)}, "
-                                          f"pick-prefix/future-place transitions "
-                                          f"{row['her_pick_prefix_transitions']}/{row['her_future_place_transitions']}, ")
-                        if real_future and args.synthetic and args.her_pick_filter_jitter:
-                            source_summary += (f"pick jitter rejected/checked {row['her_pick_jitter_rejected']}/"
-                                               f"{row['her_pick_jitter_checked']}, "
-                                               f"pick prefixes admitted {row['her_pick_prefix_trajectories']}, ")
-                    print(f"{run.steps}/{args.steps} steps, natural grasps/places/episodes "
-                          f"{run.natural['grasped']}/{run.natural['placed']}/{run.natural['episodes']}, "
-                          f"aligned policy {run.aligned_policy['grasped']}/{run.aligned_policy['placed']}/"
-                          f"{run.aligned_policy['episodes']}, "
-                          f"grasp events/release penalties {run.grasp_events}/{run.drop_events}, "
-                          f"{source_summary}"
-                          f"HER draws this episode {run.her_draws}, replay {row['replay_mode']}, "
-                          f"HER in buffer {replay.her_size}/{len(replay)} ({row['replay']['her_fraction']:.1%})", flush=True)
+                    print(format_episode(row, args.steps), flush=True)
                     run.episode_return, run.her_draws, run.episode_demo_draws = 0.0, 0, 0
                     run.episode_forced_hold_steps = run.episode_pick_collisions = 0
+                    run.episode_collision_steps = run.episode_demo_collision_steps = 0
+                    run.episode_collision_cost = 0.0
                     noise.reset()
                     begin_collection_episode(env, args, run, her_strategy, scene=scene)
                 if run.steps % args.checkpoint_every == 0:
@@ -605,6 +605,7 @@ def train(args, *, algorithm="DDPG"):
                        "total_forced_hold_steps": run.forced_hold_steps, "total_pick_collisions": run.pick_collisions,
                        "total_drop_events": run.drop_events, "release_penalty_mode": args.release_penalty_mode,
                        "event_counts_from_step": run.event_counts_from_step,
+                       "report_counts_from_step": run.report_counts_from_step,
                        "her_transitions_added": run.her_transitions, "total_her_draws": run.total_her_draws,
                        **hindsight_totals(run.counts),
                        "per_updates": run.updates, "replay": replay_composition(replay),
@@ -686,7 +687,9 @@ def main(argv=None, *, algorithm="DDPG"):
     for field in fields(RewardWeights):
         parser.add_argument("--weight-" + field.name.replace("_", "-"), type=float)
     parser.set_defaults(**DEFAULTS, release_penalty_mode=DEFAULT_RELEASE_PENALTY_MODE)
-    argv = sys.argv[1:] if argv is None else argv
+    if argv is None:
+        configure_cli_output()
+        argv = sys.argv[1:]
     if algorithm == "TD3":
         from ddpg_goal_relabel.train_td3 import add_arguments, validate_arguments
         add_arguments(parser)
