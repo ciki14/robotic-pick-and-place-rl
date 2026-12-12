@@ -83,6 +83,8 @@ def format_episode(row, max_steps):
         f"  {_future_summary(row)} | PER 池 {size}步 示范/HER {buf['demo_transitions']}/{buf['her_transitions']}步"
         f"(HER {buf['her_fraction']:.1%}) 本回合抽样 {row['demo_draws_this_episode']}/{row['her_draws_this_episode']}次",
     ]
+    if "noise_sigma" in row:
+        lines[0] += f" | OU σ {row['noise_sigma']:.4f}"
     if row["report_counts_from_step"]:
         lines[2] += f" (碰撞从第{row['report_counts_from_step'] + 1}步统计)"
     return "\n".join(lines)

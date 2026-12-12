@@ -15,13 +15,13 @@ class TD3(DDPG):
     OPTIMIZERS = ("actor_optimizer", "critic_optimizer", "critic2_optimizer")
 
     def __init__(self, device, actor_lr, critic_lr, gamma, tau, *, head_geometry="none", policy_delay=2,
-                 target_noise=0.2, noise_clip=0.5, output_activation="softsign"):
+                 target_noise=0.2, noise_clip=0.5, output_activation="softsign", actor_use_time=False):
         if isinstance(policy_delay, bool) or not isinstance(policy_delay, Integral) or policy_delay < 1:
             raise ValueError("policy_delay must be a positive integer.")
         if not all(isfinite(x) and x >= 0 for x in (target_noise, noise_clip)):
             raise ValueError("target_noise and noise_clip must be finite and nonnegative.")
         super().__init__(device, actor_lr, critic_lr, gamma, tau, head_geometry=head_geometry,
-                         output_activation=output_activation)
+                         output_activation=output_activation, actor_use_time=actor_use_time)
         self.critic2 = Critic().to(self.device)
         self.target_critic2 = deepcopy(self.critic2).eval().requires_grad_(False)
         self.critic2_optimizer = torch.optim.AdamW(self.critic2.parameters(), lr=critic_lr)

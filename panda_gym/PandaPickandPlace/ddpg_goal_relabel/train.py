@@ -41,9 +41,10 @@ from goal_relabel_trial.training_resume import (
 
 HER_GENERATION_EPISODES = 500
 MAX_TRAINING_STEPS = 409600
+DEFAULT_NOISE_SIGMA_END = 0.03
 # Editable training defaults. The CLI and the notebook accept the same keys.
 DEFAULTS = {
-    "reward": "sparse", "head_geometry": "both",
+    "reward": "sparse", "head_geometry": "both", "actor_use_time": False,
     "pick_demo_probability": 1.0, "pick_demo_max_grasps": None,
     "aligned_start_probability": 0.5, "aligned_start_anneal_episodes": 500,
     "aligned_hold_closed_probability": 0.5,  # Per confirmed policy grasp after an approach.
@@ -60,6 +61,7 @@ DEFAULTS = {
     "per_alpha": 0.6, "per_beta": 0.4, "per_epsilon": 1e-6,
     "actor_lr": 3e-4, "critic_lr": 5e-4, "gamma": 0.99, "tau": 0.005,
     "noise_sigma": 0.2, "noise_theta": 0.15,
+    "noise_anneal_steps": min(600_000, MAX_TRAINING_STEPS * 3 // 4),
     "device": "cuda:0", "render": False, "checkpoint_every": 10000,
     "weight_arm": 0.5, "weight_gripper": 0.1, "weight_time": 0.25, "weight_collision": 0.0,
     "weight_pick_collision": 5.0, "weight_grasp": 10.0, "weight_place": 20.0,
@@ -71,6 +73,17 @@ PICK_HER_STRATEGY = "pick_prefix_future_place"
 ALIGNED_RLFD_STRATEGY = "aligned_rlfd_pick_future_place"
 APPROACH_STRATEGY = "open_approach_policy_grasp_future_place"
 DEFAULT_STRATEGY = APPROACH_STRATEGY
+
+
+def exploration_sigma(args, steps):
+    """Cosine decay by completed real environment steps, including scripted approaches."""
+    duration = args.noise_anneal_steps
+    if not duration or steps <= 0:
+        return args.noise_sigma
+    if steps >= duration:
+        return args.noise_sigma_end
+    remaining = 0.5 * (1.0 + math.cos(math.pi * steps / duration))
+    return args.noise_sigma_end + (args.noise_sigma - args.noise_sigma_end) * remaining
 
 
 def select_pick_demo(seed, completed, successes, probability, max_grasps):
@@ -189,6 +202,7 @@ def save_checkpoint(path, agent, steps, episodes, args, her_strategy, algorithm=
         "algorithm": algorithm, "state_dim": STATE_DIM, "observation_layout": INPUT_LAYOUT,
         "hidden_sizes": HIDDEN_SIZES, "head_geometry": agent.actor.head_geometry, "steps": steps, "episodes": episodes,
         "episode_horizon": args.episode_horizon, "her_strategy": her_strategy,
+        "actor_use_time": agent.actor.actor_use_time,
         "release_penalty_mode": args.release_penalty_mode, "weights": asdict(args.weights),
         **({"output_activation": agent.actor.output_activation}
            if algorithm == "TD3" or agent.actor.output_activation != "tanh" else {}),
@@ -288,12 +302,15 @@ def train(args, *, algorithm="DDPG"):
         from ddpg_goal_relabel.td3_agent import TD3
         agent = TD3(device, args.actor_lr, args.critic_lr, args.gamma, args.tau, head_geometry=args.head_geometry,
                     policy_delay=args.policy_delay, target_noise=args.target_noise, noise_clip=args.noise_clip,
-                    output_activation=args.output_activation)
+                    output_activation=args.output_activation, actor_use_time=args.actor_use_time)
     else:
-        agent = DDPG(device, args.actor_lr, args.critic_lr, args.gamma, args.tau, head_geometry=args.head_geometry)
+        agent = DDPG(device, args.actor_lr, args.critic_lr, args.gamma, args.tau, head_geometry=args.head_geometry,
+                     actor_use_time=args.actor_use_time)
     args.weights = RewardWeights(**{f.name: getattr(args, "weight_" + f.name) for f in fields(RewardWeights)})
     env_id = "PandaPickAndPlaceDense-v3" if args.reward == "dense" else "PandaPickAndPlace-v3"
     saved = load_resume(args.out, algorithm) if args.resume else None
+    if saved is not None and saved.get("actor_use_time", True) != args.actor_use_time:
+        raise ValueError("The training checkpoint and config disagree on the actor's time input.")
     if algorithm == "TD3" and saved is not None and saved.get("output_activation", "tanh") != args.output_activation:
         raise ValueError("The TD3 training checkpoint and run configuration specify different actor output activations.")
     calibration = Calibration(args, env_id, saved) if algorithm == "TD3" and args.mc else None
@@ -371,6 +388,10 @@ def train(args, *, algorithm="DDPG"):
         save_checkpoint(args.out / "initial.pt", agent, 0, 0, args, her_strategy, algorithm)
     print(f"{algorithm} on {torch.cuda.get_device_name(device)} ({device}), {run.steps}/{args.steps} steps in {args.out}",
           flush=True)
+    print(f"Actor time input={args.actor_use_time}, critic time input=True. "
+          f"OU sigma={exploration_sigma(args, run.steps):.4f} at step {run.steps}, "
+          f"final={exploration_sigma(args, args.noise_anneal_steps):g}, "
+          f"anneal steps={args.noise_anneal_steps}.", flush=True)
     if algorithm == "TD3":
         print(f"TD3 actor output_activation={agent.actor.output_activation}", flush=True)
     if approach:
@@ -425,6 +446,7 @@ def train(args, *, algorithm="DDPG"):
                 mc_state = calibration.state if calibration is not None else archived_mc
                 save_resume(args.out, algorithm, {
                     "steps": run.steps, "progress": asdict(run), "scene": scene_state(scene),
+                    "actor_use_time": args.actor_use_time,
                     "agent": (agent.state_dict() if algorithm == "TD3" else
                               {name: getattr(agent, name).state_dict() for name in TRAINING_COMPONENTS}),
                     **({"output_activation": args.output_activation} if algorithm == "TD3" else {}),
@@ -438,6 +460,7 @@ def train(args, *, algorithm="DDPG"):
             if not args.resume or discard_pending_mc or start_mc_log:
                 checkpoint()
             write_json(args.out / "status.json", {"status": "running", "steps": run.steps, "episodes": run.episodes,
+                                                  "noise_sigma": exploration_sigma(args, run.steps),
                                                   "updates": run.updates, "her_strategy": her_strategy,
                                                   **demo_totals(run), "replay": replay_composition(replay)})
             pick_keep = place_keep = 0.0
@@ -466,7 +489,8 @@ def train(args, *, algorithm="DDPG"):
                     action = scripted_approach_action(scene.obs) if approach else scripted_pick_action(scene.obs)
                     forced = False
                 else:
-                    action, forced = collection_action(scene, agent.act(state, noise.sample()))
+                    exploration = noise.scaled_sample(exploration_sigma(args, run.steps))
+                    action, forced = collection_action(scene, agent.act(state, exploration))
                 obs, reward, terminated, truncated, info = env.step(action)
                 if scripted:
                     run.pick_demo_attempts += int(scene.demo_steps == 0)
@@ -553,6 +577,7 @@ def train(args, *, algorithm="DDPG"):
                             totals[name] += occurred
                     milestones = {name: run.counts[f"her_ppo_{name}_trajectories"] for name in stages}
                     row = {"steps": run.steps, "episode": run.episodes, "reset_seed": scene.seed, "events": events,
+                           "noise_sigma": exploration_sigma(args, run.steps),
                            "episode_return": run.episode_return, "timeout": bool(info["timeout"]),
                            **scene.start_log(), "grasp_events": scene.grasp_events, "drop_events": scene.drop_events,
                            "hold_closed_selected": scene.hold_closed_selected, "forced_hold_steps": run.episode_forced_hold_steps,
@@ -598,6 +623,7 @@ def train(args, *, algorithm="DDPG"):
             save_checkpoint(args.out / ("final.pt" if complete else "checkpoint.pt"),
                             agent, run.steps, run.episodes, args, her_strategy, algorithm)
             write_json(args.out / "status.json", {"status": "complete" if complete else "interrupted",
+                       "noise_sigma": exploration_sigma(args, run.steps),
                        "steps": run.steps, "episodes": run.episodes, "updates": run.updates, "natural_totals": run.natural,
                        "aligned_totals": run.aligned, "total_grasp_events": run.grasp_events,
                        "her_strategy": her_strategy, **demo_totals(run),
@@ -676,7 +702,14 @@ def main(argv=None, *, algorithm="DDPG"):
     parser.add_argument("--critic-lr", type=float)
     parser.add_argument("--gamma", type=float)
     parser.add_argument("--tau", type=float)
-    parser.add_argument("--noise-sigma", type=float, help="OU noise scale in units of the legal half-range.")
+    parser.add_argument("--actor-use-time", action=argparse.BooleanOptionalAction,
+                        help="Expose episode progress to the actor. Critics always receive progress.")
+    parser.add_argument("--noise-sigma", "--noise-sigma-start", type=float,
+                        help="Initial OU exploration scale in legal action half-ranges.")
+    parser.add_argument("--noise-sigma-end", type=float,
+                        help="Final OU exploration scale. Set to 0 for deterministic policy actions after decay.")
+    parser.add_argument("--noise-anneal-steps", type=int,
+                        help="Cosine decay length in cumulative real steps. 0 keeps the initial scale constant.")
     parser.add_argument("--noise-theta", type=float, help="OU mean reversion per control action, in [0, 2).")
     parser.add_argument("--device")
     parser.add_argument("--render", action=argparse.BooleanOptionalAction,
@@ -725,8 +758,12 @@ def main(argv=None, *, algorithm="DDPG"):
         parser.error("Use probabilities and gamma in [0, 1], and tau in (0, 1].")
     if not all(math.isfinite(x) and x > 0 for x in (args.actor_lr, args.critic_lr)):
         parser.error("Use finite positive learning rates.")
-    if not 0 <= args.noise_sigma < math.inf or not 0 <= args.noise_theta < 2:
-        parser.error("Use finite nonnegative noise sigma and noise theta in [0, 2).")
+    if args.noise_sigma_end is None:
+        args.noise_sigma_end = min(DEFAULT_NOISE_SIGMA_END, args.noise_sigma)
+    if not 0 <= args.noise_sigma_end <= args.noise_sigma < math.inf or not 0 <= args.noise_theta < 2:
+        parser.error("Use finite OU scales 0 <= end <= start and noise theta in [0, 2).")
+    if args.noise_anneal_steps < 0:
+        parser.error("--noise-anneal-steps must be nonnegative.")
     if args.out is None:
         runs_dir = HERE / "runs"
         runs_dir.mkdir(exist_ok=True)

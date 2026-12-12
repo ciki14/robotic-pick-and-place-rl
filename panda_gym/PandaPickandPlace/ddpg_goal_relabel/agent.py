@@ -17,7 +17,7 @@ OUTPUT_ACTIVATIONS = ("tanh", "softsign")
 
 
 class Actor(nn.Module):
-    def __init__(self, head_geometry="none", output_activation="tanh"):
+    def __init__(self, head_geometry="none", output_activation="tanh", *, actor_use_time=False):
         super().__init__()
         if output_activation not in OUTPUT_ACTIVATIONS:
             raise ValueError(f"Unknown actor output activation {output_activation!r}. Expected one of {OUTPUT_ACTIVATIONS}.")
@@ -26,6 +26,11 @@ class Actor(nn.Module):
         self.encoded_dim = STATE_DIM + HEAD_GEOMETRY_DIMS[head_geometry]
         first, second, third = HIDDEN_SIZES
         self.spatial_inputs = SpatialInputs(STATE_DIM, "task")
+        self.actor_use_time = actor_use_time
+        if not actor_use_time:
+            # encode() puts progress last in the base state, before optional head geometry.
+            # Mask only the actor's copy so replay and critic inputs keep the real clock.
+            self.spatial_inputs.multiplier[STATE_DIM - 1] = 0.
         self.fc1 = nn.Linear(STATE_DIM, first)
         self.fc2 = nn.Linear(first, second)
         self.fc3 = nn.Linear(second, third)
@@ -63,6 +68,7 @@ def load_actor(path, device="cpu"):
     if checkpoint.get("algorithm") not in {"DDPG", "TD3"}:
         raise ValueError(f"Expected a DDPG or TD3 policy checkpoint in {path}")
     actor = Actor(head_geometry=checkpoint.get("head_geometry", "none"),
+                  actor_use_time=checkpoint.get("actor_use_time", True),
                   output_activation=checkpoint.get("output_activation", "tanh")).to(device)
     actor.load_state_dict(checkpoint["actor"])
     actor.release_penalty_mode = checkpoint.get("release_penalty_mode", OFF_TARGET_RELEASE)
@@ -110,13 +116,22 @@ class OUNoise:
         self.state += -self.theta * self.state + self.sigma * innovation
         return self.state.copy()
 
+    def scaled_sample(self, sigma):
+        """Scale the entire correlated sample, leaving the saved OU state in its original units."""
+        sample = self.sample()
+        if self.sigma == 0:
+            return np.zeros_like(sample)
+        return sample * (sigma / self.sigma)
+
 
 class DDPG:
-    def __init__(self, device, actor_lr, critic_lr, gamma, tau, *, head_geometry="none", output_activation="tanh"):
+    def __init__(self, device, actor_lr, critic_lr, gamma, tau, *, head_geometry="none", output_activation="tanh",
+                 actor_use_time=False):
         self.device = torch.device(device)
         self.gamma = gamma
         self.tau = tau
-        self.actor = Actor(head_geometry=head_geometry, output_activation=output_activation).to(self.device)
+        self.actor = Actor(head_geometry=head_geometry, output_activation=output_activation,
+                           actor_use_time=actor_use_time).to(self.device)
         self.critic = Critic().to(self.device)
         self.target_actor = deepcopy(self.actor).eval().requires_grad_(False)
         self.target_critic = deepcopy(self.critic).eval().requires_grad_(False)

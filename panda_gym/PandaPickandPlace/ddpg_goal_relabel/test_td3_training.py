@@ -27,6 +27,7 @@ class TD3TrainingTests(unittest.TestCase):
 
     def test_mid_episode_resume_matches_continuous_training_across_mc_refresh(self):
         options = [*self.base, "--batch-size", "2", "--mc", "--mc-warmup-updates", "2",
+                   "--noise-anneal-steps", "8", "--noise-sigma-end", "0",
                    "--mc-refresh-updates", "1", "--mc-refresh-every", "4", "--mc-state-steps", "0",
                    "--mc-train-episodes", "1", "--mc-eval-episodes", "1", "--checkpoint-every", "5"]
         with tempfile.TemporaryDirectory() as tmp:
@@ -52,11 +53,14 @@ class TD3TrainingTests(unittest.TestCase):
                 self.assertEqual(len(reports), 3)  # initial fit plus the 4- and 8-step refresh
             actor = load_actor(split / "final.pt")
             self.assertEqual(actor.output_activation, "softsign")
+            self.assertFalse(actor.actor_use_time)
+            self.assertEqual(json.loads((split / "status.json").read_text())["noise_sigma"], 0.)
             for key, tensor in actor.state_dict().items():
                 torch.testing.assert_close(tensor, actual["agent"]["actor"][key], atol=0, rtol=0)
 
     def test_historical_td3_checkpoint_preserves_tanh_and_rejects_an_activation_change(self):
-        opts = [*self.base, "--batch-size", "2", "--no-mc", "--output-activation", "tanh"]
+        opts = [*self.base, "--batch-size", "2", "--no-mc", "--output-activation", "tanh",
+                "--actor-use-time", "--noise-anneal-steps", "0"]
         with tempfile.TemporaryDirectory() as tmp:
             baseline, old = Path(tmp) / "baseline", Path(tmp) / "old"
             train_td3([*opts, "--out", str(baseline), "--steps", "4"])
@@ -64,15 +68,21 @@ class TD3TrainingTests(unittest.TestCase):
             config_path = old / "config.json"
             config = json.loads(config_path.read_text(encoding="utf-8"))
             self.assertEqual(config.pop("output_activation"), "tanh")
+            self.assertTrue(config.pop("actor_use_time"))
+            config.pop("noise_sigma_end")
+            config.pop("noise_anneal_steps")
             config_path.write_text(json.dumps(config), encoding="utf-8")
             checkpoint = load_resume(old, "TD3")
             self.assertEqual(checkpoint.pop("output_activation"), "tanh")
+            self.assertTrue(checkpoint.pop("actor_use_time"))
             save_resume(old, "TD3", checkpoint)
             policy_path = old / "final.pt"
             policy = torch.load(policy_path, weights_only=True)
             self.assertEqual(policy.pop("output_activation"), "tanh")
+            self.assertTrue(policy.pop("actor_use_time"))
             torch.save(policy, policy_path)
             self.assertEqual(load_actor(policy_path).output_activation, "tanh")
+            self.assertTrue(load_actor(policy_path).actor_use_time)
 
             with redirect_stderr(StringIO()) as message, self.assertRaises(SystemExit):
                 train_td3(["--resume", str(old), "--steps", "4", "--output-activation", "softsign"])
@@ -82,6 +92,7 @@ class TD3TrainingTests(unittest.TestCase):
             train_td3(["--resume", str(old), "--steps", "4"])
             self.assertEqual(json.loads(config_path.read_text(encoding="utf-8"))["output_activation"], "tanh")
             expected, actual = (load_resume(path, "TD3") for path in (baseline, old))
+            self.assertTrue(actual["actor_use_time"])
             for name in TD3.NETWORKS:
                 torch.testing.assert_close(expected["agent"][name], actual["agent"][name], rtol=0, atol=0)
             for left, right in zip(expected["replay"]["columns"], actual["replay"]["columns"]):
