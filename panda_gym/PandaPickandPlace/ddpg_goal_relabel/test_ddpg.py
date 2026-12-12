@@ -44,7 +44,8 @@ class ReplayTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             baseline, resumed = (Path(tmp) / s for s in ("baseline", "resumed"))
             options = ["--seed", "7", "--batch-size", "32", "--buffer-size", "128",
-                       "--her-generation-episodes", "2", "--checkpoint-every", "52", "--pick-demo-probability", "0"]
+                       "--her-generation-episodes", "2", "--checkpoint-every", "52", "--pick-demo-probability", "0",
+                       "--noise-anneal-steps", "180", "--noise-sigma-end", "0"]
             generate = "ddpg_goal_relabel.hindsight.generate"
             with patch(generate, side_effect=AssertionError("RLfD must not synthesize pick data")):
                 main(["--out", str(baseline), "--max-steps", "210", *options])
@@ -62,11 +63,13 @@ class ReplayTests(unittest.TestCase):
                 main(["--out", str(resumed), "--max-steps", "180", *options])
             status = json.loads((resumed / "status.json").read_text())
             self.assertEqual((status["status"], status["steps"]), ("interrupted", 137))
+            self.assertTrue(0 < status["noise_sigma"] < .2)
             for name in ("progress.jsonl", "her_episodes.jsonl"):
                 with (resumed / name).open("ab") as log:
                     log.write(b"unfinished row after last durable checkpoint")
             with patch(generate, side_effect=AssertionError):
                 main(["--resume", str(resumed), "--max-steps", "210"])
+            self.assertEqual(json.loads((resumed / "status.json").read_text())["noise_sigma"], 0.)
             self.assertEqual(json.loads((baseline / "status.json").read_text()),
                              json.loads((resumed / "status.json").read_text()))
             for name in ("progress.jsonl", "her_episodes.jsonl"):
@@ -230,6 +233,7 @@ class ReplayTests(unittest.TestCase):
                 self.assertEqual(per_sample.call_count, episodes[-1]["updates"])
                 self.assertEqual(write_priorities.call_count, per_sample.call_count)
                 actor = load_actor(Path(tmp) / "final.pt")
+                self.assertFalse(actor.actor_use_time)
                 self.assertEqual(actor.head_geometry, "both")
                 self.assertEqual(actor.release_penalty_mode, "gripper_actions")
                 self.assertEqual(actor.reward_weights.grasp, 10.)
