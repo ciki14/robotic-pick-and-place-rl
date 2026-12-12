@@ -145,10 +145,11 @@ def update_assistance(scene, action, obs, info, scripted, hold_probability):
             scene.approach_active = False
             scene.handoff_step = scene.demo_steps
         return
-    if not obs["holding"][0] or info["drop_event"]:
+    lost = info.get("grip_lost", info["drop_event"])
+    if not obs["holding"][0] or lost:
         scene.force_hold_active = False
     if (scene.handoff_step is not None and action[3] < 0 and info["grasp_event"]
-            and obs["holding"][0] and not info["drop_event"]):
+            and obs["holding"][0] and not lost):
         rng = np.random.default_rng([scene.seed, scene.grasp_events, 68412])
         scene.force_hold_active = rng.random() < hold_probability
         scene.hold_closed_selected |= scene.force_hold_active
@@ -171,18 +172,20 @@ def record_donor_step(scene, before, action, obs, info, terminated, truncated, *
     if real_future:
         for key in ("grasp_event", "collision", "drop_event", "place_event"):
             after["_" + key] = info[key]
+        after["_grip_lost"] = info.get("grip_lost", info["drop_event"])
         after["_carry_substeps"] = info.get("carry_substeps", ())
         after["_carry_continuous"] = info.get("carry_continuous", False)
         after["_terminated"], after["_truncated"] = terminated, truncated
     scene.episode.append((before, action.copy(), after))
 
 
-def save_checkpoint(path, agent, steps, episodes, episode_horizon, her_strategy):
+def save_checkpoint(path, agent, steps, episodes, args, her_strategy):
     tmp = path.with_suffix(".tmp")
     torch.save({
         "algorithm": "DDPG", "state_dim": STATE_DIM, "observation_layout": INPUT_LAYOUT,
         "hidden_sizes": HIDDEN_SIZES, "head_geometry": agent.actor.head_geometry, "steps": steps, "episodes": episodes,
-        "episode_horizon": episode_horizon, "her_strategy": her_strategy,
+        "episode_horizon": args.episode_horizon, "her_strategy": her_strategy,
+        "release_penalty_mode": args.release_penalty_mode, "weights": asdict(args.weights),
         "actor": agent.actor.state_dict(), "critic": agent.critic.state_dict(),
         "target_actor": agent.target_actor.state_dict(), "target_critic": agent.target_critic.state_dict(),
     }, tmp)
@@ -332,7 +335,7 @@ def train(args):
         noise.state[:] = saved["noise_state"]
         noise.rng.bit_generator.state = saved["noise_rng"]
     else:
-        save_checkpoint(args.out / "initial.pt", agent, 0, 0, args.episode_horizon, her_strategy)
+        save_checkpoint(args.out / "initial.pt", agent, 0, 0, args, her_strategy)
     print(f"DDPG on {torch.cuda.get_device_name(device)} ({device}), {run.steps}/{args.steps} steps in {args.out}",
           flush=True)
     if approach:
@@ -529,6 +532,7 @@ def train(args):
                           f"{run.natural['grasped']}/{run.natural['placed']}/{run.natural['episodes']}, "
                           f"aligned policy {run.aligned_policy['grasped']}/{run.aligned_policy['placed']}/"
                           f"{run.aligned_policy['episodes']}, "
+                          f"grasp events/release penalties {run.grasp_events}/{run.drop_events}, "
                           f"{source_summary}"
                           f"HER draws this episode {run.her_draws}, replay {row['replay_mode']}, "
                           f"HER in buffer {replay.her_size}/{len(replay)} ({row['replay']['her_fraction']:.1%})", flush=True)
@@ -538,13 +542,13 @@ def train(args):
                     begin_collection_episode(env, args, run, her_strategy, scene=scene)
                 if run.steps % args.checkpoint_every == 0:
                     checkpoint()
-                    save_checkpoint(args.out / "checkpoint.pt", agent, run.steps, run.episodes, args.episode_horizon,
+                    save_checkpoint(args.out / "checkpoint.pt", agent, run.steps, run.episodes, args,
                                     her_strategy)
             if committed_steps != run.steps:
                 checkpoint()
             complete = run.steps == args.steps
             save_checkpoint(args.out / ("final.pt" if complete else "checkpoint.pt"),
-                            agent, run.steps, run.episodes, args.episode_horizon, her_strategy)
+                            agent, run.steps, run.episodes, args, her_strategy)
             write_json(args.out / "status.json", {"status": "complete" if complete else "interrupted",
                        "steps": run.steps, "episodes": run.episodes, "updates": run.updates, "natural_totals": run.natural,
                        "aligned_totals": run.aligned, "total_grasp_events": run.grasp_events,
