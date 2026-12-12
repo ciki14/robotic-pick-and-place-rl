@@ -26,7 +26,7 @@ class TD3TrainingTests(unittest.TestCase):
             "--buffer-size", "40", "--aligned-start-probability", "0", "--seed", "14"]
 
     def test_mid_episode_resume_matches_continuous_training_across_mc_refresh(self):
-        options = [*self.base, "--batch-size", "2", "--mc-warmup-updates", "2",
+        options = [*self.base, "--batch-size", "2", "--mc", "--mc-warmup-updates", "2",
                    "--mc-refresh-updates", "1", "--mc-refresh-every", "4", "--mc-state-steps", "0",
                    "--mc-train-episodes", "1", "--mc-eval-episodes", "1", "--checkpoint-every", "5"]
         with tempfile.TemporaryDirectory() as tmp:
@@ -88,7 +88,7 @@ class TD3TrainingTests(unittest.TestCase):
                 np.testing.assert_array_equal(left, right)
 
     def test_interrupt_during_calibration_resumes_missing_seeds(self):
-        options = [*self.base, "--batch-size", "2", "--mc-warmup-updates", "2", "--mc-state-steps", "0",
+        options = [*self.base, "--batch-size", "2", "--mc", "--mc-warmup-updates", "2", "--mc-state-steps", "0",
                    "--mc-train-episodes", "1", "--mc-eval-episodes", "1", "--mc-refresh-every", "0"]
         stop = SimpleNamespace(requested=False)
 
@@ -123,9 +123,8 @@ class TD3TrainingTests(unittest.TestCase):
             for name in ("steps", "episodes", "updates", "pick_demo_steps", "her_transitions"):
                 self.assertEqual(snapshot["progress"][name], 0)
             self.assertEqual(snapshot["agent"]["td_updates"], 0)
-            self.assertEqual(snapshot["mc"]["updates"], 0)
-            self.assertEqual(snapshot["mc"]["rounds"], 0)
-            self.assertIsNone(snapshot["mc"]["pending"])
+            self.assertNotIn("mc", snapshot)
+            self.assertFalse((Path(tmp) / "mc_metrics.jsonl").exists())
             self.assertEqual(len(snapshot["replay"]["active"]), 0)
             self.assertEqual(len(snapshot["replay"]["priorities"]), 0)
             self.assertTrue(all(len(column) == 0 for column in snapshot["replay"]["columns"]))
@@ -138,6 +137,63 @@ class TD3TrainingTests(unittest.TestCase):
                 torch.testing.assert_close(snapshot["agent"][name], getattr(expected, name).state_dict(), rtol=0, atol=0)
             for name in TD3.OPTIMIZERS:
                 self.assertEqual(snapshot["agent"][name]["state"], {})
+
+    def test_disabling_pending_mc_preserves_weights_and_committed_log_on_resume(self):
+        opts = [*self.base, "--batch-size", "16", "--no-synthetic", "--mc", "--mc-warmup-updates", "2",
+                "--mc-refresh-updates", "2", "--mc-refresh-every", "4", "--mc-state-steps", "0",
+                "--mc-train-episodes", "1", "--mc-eval-episodes", "0"]
+        stop = SimpleNamespace(requested=False)
+        applied = 0
+        original_update = TD3.update_mc
+
+        def stop_after_first_refresh_update(agent, *args, **kwargs):
+            nonlocal applied
+            loss = original_update(agent, *args, **kwargs)
+            applied += 1
+            stop.requested = applied == 3
+            return loss
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            log = path / "mc_metrics.jsonl"
+            with patch("ddpg_goal_relabel.train.interrupted", return_value=nullcontext(stop)), \
+                    patch.object(TD3, "update_mc", stop_after_first_refresh_update):
+                train_td3([*opts, "--out", tmp, "--steps", "6"])
+            partial = load_resume(path, "TD3")
+            self.assertEqual(partial["steps"], 4)
+            self.assertEqual(partial["mc"]["pending"]["completed"], 1)
+            committed = log.read_bytes()
+            self.assertTrue(committed)
+            with log.open("ab") as stream:
+                stream.write(b"uncommitted")
+
+            with patch("ddpg_goal_relabel.mc_calibration.collect_mc_batch", side_effect=AssertionError):
+                train_td3(["--resume", tmp, "--no-mc", "--steps", "4"])
+                snapshot = load_resume(path, "TD3")
+                torch.testing.assert_close(snapshot["agent"], partial["agent"], rtol=0, atol=0)
+                self.assertIsNone(snapshot["mc"]["pending"])
+                self.assertEqual(snapshot["mc"]["updates"], 3)
+                self.assertEqual(snapshot["log_offsets"]["mc"], len(committed))
+                train_td3(["--resume", tmp, "--steps", "6"])
+            self.assertEqual(log.read_bytes(), committed)
+
+            train_td3(["--resume", tmp, "--mc", "--steps", "8"])
+            reports = [json.loads(row) for row in log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([(r["phase"], r["step"]) for r in reports], [("warmup", 0), ("refresh", 8)])
+            self.assertEqual(load_resume(path, "TD3")["mc"]["updates"], 5)
+
+    def test_enable_mc_for_the_first_time_uses_next_scheduled_refresh(self):
+        opts = [*self.base, "--batch-size", "16", "--mc-warmup-updates", "2", "--mc-refresh-updates", "1",
+                "--mc-refresh-every", "4", "--mc-state-steps", "0", "--mc-train-episodes", "1", "--mc-eval-episodes", "0"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            log = path / "mc_metrics.jsonl"
+            with patch("ddpg_goal_relabel.mc_calibration.collect_mc_batch", side_effect=AssertionError):
+                train_td3([*opts, "--out", tmp, "--steps", "2"])
+            self.assertFalse(log.exists())
+            train_td3(["--resume", tmp, "--mc", "--steps", "4"])
+            report, = [json.loads(row) for row in log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual((report["phase"], report["step"], report["updates"]), ("refresh", 4, 1))
 
     def test_td3_resume_rejects_ddpg_directory(self):
         with tempfile.TemporaryDirectory() as tmp:

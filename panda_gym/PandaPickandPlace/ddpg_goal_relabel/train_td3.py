@@ -1,4 +1,4 @@
-"""Train TD3 with physical pick demonstrations, future-place HER and Monte Carlo critic calibration."""
+"""Train TD3 with physical pick demonstrations, future-place HER and optional Monte Carlo critic calibration."""
 
 import argparse
 import json
@@ -19,7 +19,7 @@ from ddpg_goal_relabel.agent import OUTPUT_ACTIVATIONS
 
 TD3_DEFAULTS = {
     "output_activation": "softsign", "policy_delay": 2, "target_noise": 0.2, "noise_clip": 0.5,
-    "mc": True, "mc_weight": 1.0, "mc_warmup_updates": 100,
+    "mc": False, "mc_weight": 1.0, "mc_warmup_updates": 100,
     "mc_refresh_every": 10000, "mc_refresh_updates": 20,
     "mc_train_episodes": 8, "mc_eval_episodes": 8, "mc_state_steps": [0, 25, 60],
 }
@@ -32,7 +32,8 @@ def add_arguments(parser):
     parser.add_argument("--policy-delay", type=int, help="TD critic updates per actor and target update.")
     parser.add_argument("--target-noise", type=float, help="Target smoothing deviation in legal action half-ranges.")
     parser.add_argument("--noise-clip", type=float, help="Target smoothing clip in legal action half-ranges.")
-    parser.add_argument("--mc", action=argparse.BooleanOptionalAction, help="Calibrate critics on simulated returns.")
+    parser.add_argument("--mc", action=argparse.BooleanOptionalAction,
+                        help="Enable Monte Carlo critic calibration. On resume, omit this flag to keep the saved setting.")
     parser.add_argument("--mc-weight", type=float, help="Weight of the two critics' empirical-return regression loss.")
     parser.add_argument("--mc-warmup-updates", type=int, help="Critic-only minibatches before online TD3 starts.")
     parser.add_argument("--mc-refresh-every", type=int, help="Real collection steps between calibrations. 0 disables refresh.")
@@ -62,7 +63,7 @@ class Calibration:
     def __init__(self, args, env_id, saved):
         self.args = args
         self.env_id = env_id
-        self.state = saved["mc"] if saved is not None else {
+        self.state = saved["mc"] if saved is not None and "mc" in saved else {
             "last_step": None, "rounds": 0, "updates": 0, "pending": None,
         }
 

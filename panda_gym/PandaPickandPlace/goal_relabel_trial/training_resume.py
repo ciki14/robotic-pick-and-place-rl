@@ -57,13 +57,13 @@ def parse_run_args(parser, argv, algorithm):
                             ("release_penalty_mode", LEGACY_RELEASE_PENALTY_MODE),
                             ("her_pick_keep_probability", 1.0), ("her_place_keep_probability", 1.0),
                             ("her_pick_generation_episodes", None), ("her_place_generation_episodes", None),
-                            ("her_pick_filter_jitter", False), ("output_activation", "tanh"),
+                            ("her_pick_filter_jitter", False), ("output_activation", "tanh"), ("mc", True),
                             ("pick_demo_probability", 0.0),
                             ("pick_demo_max_grasps", 0)):
         if name in vars(args) and name not in config:
             saved[name] = old_value
     args = parser.parse_args(argv, namespace=argparse.Namespace(**saved))
-    for name in saved.keys() - {"steps", "render", "device", "checkpoint_every", "protect_demo_buffer"}:
+    for name in saved.keys() - {"steps", "render", "device", "checkpoint_every", "protect_demo_buffer", "mc"}:
         if getattr(args, name) != saved[name]:
             parser.error(f"--{name.replace('_', '-')} must match the saved value {saved[name]!r} to resume.")
     args.out = args.resume = directory
