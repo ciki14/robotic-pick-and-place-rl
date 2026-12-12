@@ -53,7 +53,8 @@ def parse_run_args(parser, argv, algorithm):
     # Keep historical replay rewards and the collection policy consistent on resume.
     for name, old_value in (("weight_pick_collision", 0.0), ("aligned_hold_closed_probability", 0.0),
                             ("protect_her_buffer", True), ("protect_demo_buffer", False),
-                            ("noise_theta", 0.15), ("episode_horizon", 100),
+                            ("noise_theta", 0.15), ("noise_anneal_steps", 0),
+                            ("actor_use_time", True), ("episode_horizon", 100),
                             ("release_penalty_mode", LEGACY_RELEASE_PENALTY_MODE),
                             ("her_pick_keep_probability", 1.0), ("her_place_keep_probability", 1.0),
                             ("her_pick_generation_episodes", None), ("her_place_generation_episodes", None),
@@ -62,7 +63,9 @@ def parse_run_args(parser, argv, algorithm):
         if name in vars(args) and name not in config:
             saved[name] = old_value
     args = parser.parse_args(argv, namespace=argparse.Namespace(**saved))
-    for name in saved.keys() - {"steps", "render", "device", "checkpoint_every", "protect_demo_buffer"}:
+    adjustable = {"steps", "render", "device", "checkpoint_every", "protect_demo_buffer",
+                  "noise_sigma_end", "noise_anneal_steps"}
+    for name in saved.keys() - adjustable:
         if getattr(args, name) != saved[name]:
             parser.error(f"--{name.replace('_', '-')} must match the saved value {saved[name]!r} to resume.")
     args.out = args.resume = directory
