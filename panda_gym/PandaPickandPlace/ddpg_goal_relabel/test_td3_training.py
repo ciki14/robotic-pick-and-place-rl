@@ -52,6 +52,8 @@ class TD3TrainingTests(unittest.TestCase):
                     reports = [json.loads(line) for line in log]
                 self.assertEqual(len(reports), 3)  # initial fit plus the 4- and 8-step refresh
             actor = load_actor(split / "final.pt")
+            self.assertEqual(actual["goal_tolerance"], .01)
+            self.assertEqual(actor.goal_tolerance, .01)
             self.assertEqual(actor.output_activation, "softsign")
             self.assertFalse(actor.actor_use_time)
             self.assertEqual(json.loads((split / "status.json").read_text())["noise_sigma"], 0.)

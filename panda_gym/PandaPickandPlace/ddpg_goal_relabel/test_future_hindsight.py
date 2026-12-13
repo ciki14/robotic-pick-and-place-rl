@@ -140,9 +140,14 @@ class FutureHindsightTests(unittest.TestCase):
                 self.assertEqual(added, replay.her_size)
 
     def test_real_bullet_rerun_at_future_goal_reproduces_her_samples(self):
+        for tolerance in (.01, .05):
+            with self.subTest(goal_tolerance=tolerance):
+                self._rerun_at_future_goal(tolerance)
+
+    def _rerun_at_future_goal(self, tolerance):
         rng = Mock()
         rng.choice.return_value = [-1]
-        with closing(make_env("PandaPickAndPlaceDense-v3")) as env:
+        with closing(make_env("PandaPickAndPlaceDense-v3", goal_tolerance=tolerance)) as env:
             obs, _ = env.reset(seed=0)
             obs, aligned = try_aligned_start(env, obs, 0)
             self.assertTrue(aligned)
@@ -156,8 +161,10 @@ class FutureHindsightTests(unittest.TestCase):
                 record_donor_step(scene, before, command, obs, info, end, truncated, real_future=True)
                 if end or truncated:
                     break
-            path, grasp_step, _, _ = next(future_place_paths(scene.episode, rng, reward_type="dense"))
-            replay = ReplayBuffer(64, np.random.default_rng(42), max_her_fraction=1., head_geometry="both")
+            path, grasp_step, _, _ = next(future_place_paths(scene.episode, rng, reward_type="dense",
+                                                            goal_tolerance=tolerance))
+            replay = ReplayBuffer(64, np.random.default_rng(42), max_her_fraction=1., head_geometry="both",
+                                  goal_tolerance=tolerance)
             self.assertEqual(replay.add_future_place_path(path), len(path))
 
             obs, _ = env.reset(seed=0)
@@ -178,6 +185,30 @@ class FutureHindsightTests(unittest.TestCase):
                     break
             self.assertTrue(info["place_event"])
             self.assertEqual(step, path[-1].episode_step)
+
+    def test_goal_tolerance_controls_first_supported_hit_and_replay_acceptance(self):
+        source = donor()
+        source[-1][2]["_carry_substeps"][2:2] = [
+            (.020, frame(.094, 3), True), (.024, frame(.106, 3), False), (.028, frame(.105, 3), True)]
+        rng = Mock()
+        rng.choice.return_value = [-1]  # The same .11 m goal at all three tolerances.
+        strict = ReplayBuffer(64, np.random.default_rng(42), max_her_fraction=1., goal_tolerance=.01)
+        for tolerance, elapsed in ((.05, .016), (.02, .020), (.01, .028)):
+            with self.subTest(goal_tolerance=tolerance):
+                (path, _, _, _), = future_place_paths(source, rng, goal_tolerance=tolerance)
+                self.assertEqual(path[-1].elapsed_s, elapsed)
+                self.assertEqual(strict.add_future_place_path(path), len(path) if tolerance == .01 else 0)
+        self.assertEqual(strict.her_size, 2)
+
+    def test_tighter_goal_preserves_minimum_carry_and_rejects_an_early_hit(self):
+        rng = np.random.default_rng(42)
+        self.assertEqual(list(future_place_paths(carry_at(.049), rng, goal_tolerance=.01)), [])
+        source = carry_at(.046, .054)
+        self.assertEqual(list(future_place_paths(source, rng, goal_tolerance=.01)), [])
+        (legacy, _, _, _), = future_place_paths(source, rng, goal_tolerance=.01, measured_place_goal=False)
+        replay = ReplayBuffer(64, rng, max_her_fraction=1., goal_tolerance=.01)
+        self.assertEqual(replay.add_future_place_path(legacy), 0)
+        self.assertEqual(replay.add_future_place_path(legacy, measured_place_goal=False), len(legacy))
 
     def test_exact_physical_substep_and_reward_at_first_loaded_hit(self):
         source = donor()
@@ -327,9 +358,10 @@ class FutureHindsightTests(unittest.TestCase):
         scene = SimpleNamespace(episode=source, episode_start_step=0, seed=18,
                                 start_kind="aligned", hold_closed_selected=True,
                                 env=SimpleNamespace(episode_horizon=100))
-        args = SimpleNamespace(**DEFAULTS, weights=DEFAULT_WEIGHTS)
-        for admit in (False, True):
-            replay = ReplayBuffer(64, np.random.default_rng(42), max_her_fraction=float(admit))
+        for admit, tolerance, displacement in ((False, .05, .068), (True, .05, .068), (True, .01, .11)):
+            args = SimpleNamespace(**(DEFAULTS | {"weights": DEFAULT_WEIGHTS, "goal_tolerance": tolerance}))
+            replay = ReplayBuffer(64, np.random.default_rng(42), max_her_fraction=float(admit),
+                                  goal_tolerance=tolerance)
             counts, log = dict.fromkeys(HER_METRICS, 0), io.StringIO()
             with patch("ddpg_goal_relabel.hindsight.generate", return_value=[]) as generated:
                 written = finish_ddpg_hindsight(scene, 4, args, counts, log, episode_number=1,
@@ -343,7 +375,7 @@ class FutureHindsightTests(unittest.TestCase):
             self.assertEqual(item["source_grasp_step"], 1)
             self.assertEqual(item["source_carry_start_step"], 2)
             self.assertAlmostEqual(item["goal_displacement_m"], .11)
-            self.assertAlmostEqual(item["first_hit_displacement_m"], .068)
+            self.assertAlmostEqual(item["first_hit_displacement_m"], displacement)
             self.assertEqual(counts["her_sources_with_output"], 1)
             self.assertEqual(counts["her_sources_without_output"], 0)
             self.assertEqual(counts["her_ppo_grasped_trajectories"], 0)
@@ -351,7 +383,8 @@ class FutureHindsightTests(unittest.TestCase):
             self.assertEqual(written, item["transitions"] if admit else 0)
 
     def test_future_place_counts_track_generated_paths_before_schedule_and_admission(self):
-        args = SimpleNamespace(**(DEFAULTS | {"weights": DEFAULT_WEIGHTS, "her_future_goals_per_carry": 2}))
+        args = SimpleNamespace(**(DEFAULTS | {"weights": DEFAULT_WEIGHTS, "her_future_goals_per_carry": 2,
+                                              "goal_tolerance": .05}))
         counts = dict.fromkeys(HER_METRICS, 0)
         keys = ("her_future_place_generated", "her_future_place_trajectories", "her_future_place_transitions")
         # A previous checkpoint may already have the admission totals but no generation count.

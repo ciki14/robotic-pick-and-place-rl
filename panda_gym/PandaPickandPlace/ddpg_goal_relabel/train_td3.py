@@ -105,7 +105,8 @@ class Calibration:
                 data = collect_mc_batch(agent.actor, seeds=(seed,), aligned_seeds=(seed,) if i % 2 else (),
                                         gamma=args.gamma, env_id=self.env_id, weights=args.weights,
                                         episode_horizon=args.episode_horizon, release_penalty_mode=args.release_penalty_mode,
-                                        head_geometry=args.head_geometry, state_steps=branch_steps)
+                                        head_geometry=args.head_geometry, state_steps=branch_steps,
+                                        goal_tolerance=args.goal_tolerance)
                 samples.append(asdict(data))
             if samples:
                 batches[kind] = concat_mc_batches([MCBatch(**sample) for sample in samples])

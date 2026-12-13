@@ -6,6 +6,7 @@ from fractions import Fraction
 import numpy as np
 import torch
 
+from ddpg_goal_relabel.hindsight import MIN_CARRY_DISTANCE
 from goal_relabel_trial.synthetic import GOAL_RADIUS
 from goal_relabel_trial.train import ACTION_DIM, STATE_DIM, _actions_in_support, encode, encode_hindsight
 from goal_relabel_trial.relative_geometry import HEAD_GEOMETRY_DIMS
@@ -16,9 +17,13 @@ DEFAULT_MAX_HER_FRACTION = 0.25
 
 class ReplayBuffer:
     def __init__(self, capacity, rng, *, alpha=0.6, epsilon=1e-6, head_geometry="none",
-                 max_her_fraction=DEFAULT_MAX_HER_FRACTION, protect_her=True, protect_demo=True):
+                 max_her_fraction=DEFAULT_MAX_HER_FRACTION, protect_her=True, protect_demo=True,
+                 goal_tolerance=GOAL_RADIUS):
         if capacity < 1:
             raise ValueError("Replay capacity must be positive.")
+        if not 0 < goal_tolerance < np.inf:
+            raise ValueError("Goal tolerance must be positive and finite.")
+        self.goal_tolerance = goal_tolerance
         self.capacity = capacity
         self.rng = rng
         if not 0 <= max_her_fraction <= 1:
@@ -289,13 +294,17 @@ class ReplayBuffer:
             return 0
         return self._admit_her(columns)
 
-    def add_future_place_path(self, path):
+    def add_future_place_path(self, path, *, measured_place_goal=True):
         """Store a measured, continuously held transport segment with its relabelled goal."""
         if not path or path[-1].event != "place":
             return 0
         goal = path[0].obs["desired_goal"]
+        start = path[0].obs["achieved_goal"]
+        hit = path[-1].next_obs["achieved_goal"]
         if (not np.isfinite(goal).all() or
-                np.linalg.norm(path[0].obs["achieved_goal"] - goal) <= GOAL_RADIUS):
+                not np.linalg.norm(start - goal) > max(MIN_CARRY_DISTANCE, self.goal_tolerance) or
+                not np.linalg.norm(hit - goal) < self.goal_tolerance or
+                (measured_place_goal and np.linalg.norm(hit - start) < MIN_CARRY_DISTANCE)):
             return 0
         states, next_states = [], []
         for i, item in enumerate(path):
@@ -311,8 +320,7 @@ class ReplayBuffer:
                 return 0
             states.append(state)
             next_states.append(encode(item.next_obs, head_geometry=self.head_geometry))
-        if (not np.linalg.norm(path[-1].next_obs["achieved_goal"] - goal) < GOAL_RADIUS
-                or not _actions_in_support(path)):
+        if not _actions_in_support(path):
             return 0
         # Use the exact executed actions, including a forced close when the episode used it.
         return self._admit_her((np.stack(states), np.stack([t.action for t in path]),

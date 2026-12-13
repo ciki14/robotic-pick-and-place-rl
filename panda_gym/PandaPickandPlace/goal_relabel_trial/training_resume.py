@@ -55,6 +55,7 @@ def parse_run_args(parser, argv, algorithm):
                             ("protect_her_buffer", True), ("protect_demo_buffer", False),
                             ("noise_theta", 0.15), ("noise_anneal_steps", 0),
                             ("actor_use_time", True), ("episode_horizon", 100),
+                            ("goal_tolerance", 0.05),  # Older runs used the native Panda Gym tolerance.
                             ("release_penalty_mode", LEGACY_RELEASE_PENALTY_MODE),
                             ("her_pick_keep_probability", 1.0), ("her_place_keep_probability", 1.0),
                             ("her_pick_generation_episodes", None), ("her_place_generation_episodes", None),

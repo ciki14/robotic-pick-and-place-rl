@@ -106,7 +106,7 @@ def _rollouts(envs, actor, device, head_geometry, gamma, actions):
 
 @torch.inference_mode()
 def collect_mc_batch(actor, *, seeds, gamma, env_id, weights, episode_horizon, release_penalty_mode,
-                     head_geometry, state_steps=(0,), prefixes=None, aligned_seeds=()):
+                     head_geometry, state_steps=(0,), prefixes=None, aligned_seeds=(), goal_tolerance=None):
     """Collect real G(s,a) for distinct first actions, followed by the frozen deterministic actor.
 
     Steps count actions since reset. Ordinary training prefixes use the supplied actor.
@@ -125,7 +125,8 @@ def collect_mc_batch(actor, *, seeds, gamma, env_id, weights, episode_horizon, r
     with ExitStack() as stack:
         def direct_env():
             return stack.enter_context(closing(make_env(env_id, weights=weights, episode_horizon=episode_horizon,
-                                                        release_penalty_mode=release_penalty_mode)))
+                                                        release_penalty_mode=release_penalty_mode,
+                                                        goal_tolerance=goal_tolerance)))
 
         planner, clients = direct_env(), []
         for seed in seeds:

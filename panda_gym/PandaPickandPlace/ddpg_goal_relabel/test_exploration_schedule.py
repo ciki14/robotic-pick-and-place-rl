@@ -74,6 +74,22 @@ class ExplorationScheduleTests(unittest.TestCase):
                 with self.subTest(options=options), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     parsed("--out", tmp, *options)
 
+    def test_goal_tolerance_for_fresh_and_legacy_runs(self):
+        with TemporaryDirectory() as tmp:
+            self.assertEqual(parsed("--out", tmp).goal_tolerance, .01)
+            self.assertEqual(parsed("--out", tmp, "--goal-tolerance", ".02").goal_tolerance, .02)
+            for value in ("0", "nan", "inf", "-1"):
+                with self.subTest(value=value), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    parsed("--out", tmp, "--goal-tolerance", value)
+            config = Path(tmp) / "config.json"
+            config.write_text(json.dumps({"algorithm": "DDPG"}), encoding="utf-8")
+            save_resume(Path(tmp), "DDPG", {})
+            self.assertEqual(parsed("--resume", tmp).goal_tolerance, .05)
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parsed("--resume", tmp, "--goal-tolerance", ".01")
+            config.write_text(json.dumps({"algorithm": "DDPG", "goal_tolerance": .01}), encoding="utf-8")
+            self.assertEqual(parsed("--resume", tmp).goal_tolerance, .01)
+
     def test_historical_fixed_noise_is_retained_unless_explicitly_overridden(self):
         with TemporaryDirectory() as tmp:
             (Path(tmp) / "config.json").write_text(json.dumps({"algorithm": "DDPG", "noise_sigma": .36}),

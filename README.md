@@ -1,10 +1,10 @@
 # Learning robotic pick and place
 
-**TD3 reached the target in 99 of 100 new scenes** with a frozen policy in Panda Gym and PyBullet. The robot started each episode away from a free cube, chose when to close its gripper and transported the cube to a tabletop or airborne target.
+**TD3 reached the target in 99 of 100 new scenes at 5 cm tolerance and 42 of 100 at 1 cm.** Both evaluations used the same frozen policy trained with a 5 cm tolerance in Panda Gym and PyBullet. The robot started each episode away from a free cube, chose when to close its gripper and transported the cube to a tabletop or airborne target.
 
 ![Two unassisted TD3 rollouts in PyBullet. The robot carries a blue cube to an amber target.](demo/td3.gif)
 
-*First two evaluation episodes, slowed down 5×. The blue cube must reach the amber target while both finger pads support it. The task ends on arrival. It does not test releasing the cube or leaving it stable after release.*
+*First two episodes at 1 cm tolerance, slowed down 5×. The amber outline shows the outer boundary for the entire blue cube. Both finger pads must support it on arrival. The task ends on arrival. It does not test releasing the cube or leaving it stable after release.*
 
 ## Try the trained policy
 
@@ -13,14 +13,21 @@ The [small inference model](demo/td3-470k-actor.pt) contains the actor and evalu
 ```bash
 python -m pip install -r requirements.txt
 python evaluate.py demo/td3-470k-actor.pt
-python evaluate.py demo/td3-470k-actor.pt --episodes 2 --gif rollout.gif
+python evaluate.py demo/td3-470k-actor.pt --goal-tolerance 0.01
+python evaluate.py demo/td3-470k-actor.pt --goal-tolerance 0.01 --episodes 2 --gif rollout.gif
 ```
 
-The 470,000-step TD3 checkpoint achieved **99 grasps and 99 placements in 100 episodes** without demonstrations, forced holds or exploration noise. Evaluation used consecutive reset seeds 1,000,000 through 1,000,101, skipping the two scenes already solved at reset. Each episode allowed up to 100 control steps. Results describe one trained policy and the project's [custom contact and success rules](panda_gym/PandaPickandPlace/goal_relabel_trial/contact_environment.py). The same evaluation script accepts a DDPG checkpoint.
+The 470,000-step TD3 checkpoint achieved **99 grasps in 100 episodes** at every tolerance tested, without demonstrations, forced holds or exploration noise.
+
+| Maximum 3D center error | 5 cm (training) | 3 cm | 2 cm | 1.5 cm | 1 cm |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Successful placements out of 100 | 99 | 94 | 82 | 70 | 42 |
+
+The evaluator reads the tolerance from the model and assumes 5 cm for older models. Use `--goal-tolerance` to override it in metres. A stricter evaluation keeps the original reset set. Evaluation used consecutive reset seeds 1,000,000 through 1,000,101, skipping the two scenes already solved at reset. Each episode allowed up to 100 control steps. Results describe one trained policy and the project's [custom contact and success rules](panda_gym/PandaPickandPlace/goal_relabel_trial/contact_environment.py). The same evaluation script accepts a DDPG checkpoint.
 
 ## What changed when I switched from DDPG to TD3?
 
-Both agents used the same observation and action spaces, rewards, replay settings and training seed (42). The table compares **online training** at a shared budget of 220,000 real environment steps. Counts include only unassisted episodes. Exploration noise was still active.
+Both agents used the original 5 cm tolerance, the same observation and action spaces, rewards, replay settings and training seed (42). The table compares **online training** at a shared budget of 220,000 real environment steps. Counts include only unassisted episodes. Exploration noise was still active.
 
 | Algorithm | Grasps in last 100 | Placements in last 100 | Placements over all unassisted episodes |
 | --- | ---: | ---: | ---: |
@@ -37,7 +44,7 @@ Rebuild the figure and the counts with `python results/compare.py`. The two [epi
 
 - **Approach and grasp.** Early in training a scripted controller sometimes moves the open gripper into a viable grasp pose. The policy decides when to close it. The chance of assistance starts at 0.5 and falls linearly to zero over 5,000 episodes. After a verified grasp in an assisted episode, a separate 0.5 draw can keep the fingers closed during transport.
 - **Learning from demonstrations.** The policy learns from the scripted approach transitions and its own actions through the same reinforcement learning objective. Prioritized replay updates each sampled transition using its TD error.
-- **Hindsight experience replay (HER).** A continuous carry can supply a second target from positions the cube physically reached. The relabelled episode ends at the first qualifying hit. The start must lie outside the new target's tolerance. Pick demonstrations and future-goal replay serve different phases.
+- **Hindsight experience replay (HER).** A continuous carry can supply a second target from positions the cube physically reached. The relabelled episode ends at the first qualifying hit. The new target must be over 5 cm away from the carry start and outside the placement tolerance. The cube must travel at least 5 cm from the start by its first supported hit. Pick demonstrations and future-goal replay serve different phases.
 - **Policy and critics.** The actor combines the robot and object state with relative positions and orientation at its output layer. Softsign maps four outputs into feasible translation and gripper commands. The critic sees the episode clock. TD3 adds a second critic, target policy smoothing and delayed policy updates.
 - **Rewards.** A verified bilateral grasp earns 10. Goal arrival earns 20. An active release away from the target costs 15, pre-grasp contact costs 1 per affected step and timeout costs 25. Motion, gripper effort and elapsed time add smaller costs.
 
@@ -50,7 +57,9 @@ Training uses CUDA. Install a CUDA-enabled build of PyTorch 2.5.1 for your syste
 | TD3 | [TD3 with optional MC calibration](panda_gym/PandaPickandPlace/ddpg_goal_relabel/TD3%20with%20MC.ipynb) | [train_td3.py](panda_gym/PandaPickandPlace/ddpg_goal_relabel/train_td3.py) |
 | DDPG | [DDPG with HER](panda_gym/PandaPickandPlace/ddpg_goal_relabel/DDPG%20with%20HER.ipynb) | [train.py](panda_gym/PandaPickandPlace/ddpg_goal_relabel/train.py) |
 
-The notebooks reproduce the run settings, including a planned upper limit of 1,638,400 steps, batch size 512 and a 100,000-transition buffer. Monte Carlo calibration was disabled. Use `render = False` for headless training. To resume, set `resume_dir` to a trusted local run directory containing the full training state. The included inference model has no optimizer or replay state.
+New runs start from scratch with `goal_tolerance = 0.01` (1 cm). To reproduce the earlier training settings, set it to `0.05`. A placement requires a 3D center distance strictly below the tolerance while the robot holds the cube. The rounded outline follows the cube's orientation and spans 6 cm along each local axis for a 4 cm cube at 1 cm tolerance. It has no collision shape.
+
+The notebooks use a planned upper limit of 1,638,400 steps, batch size 512 and a 100,000-transition buffer. Monte Carlo calibration was disabled. Use `render = False` for headless training. To resume, set `resume_dir` to a trusted local run directory containing the full training state. Resuming preserves the original tolerance and replay data. The included inference model has no optimizer or replay state.
 
 Run the simulation and agent tests with
 

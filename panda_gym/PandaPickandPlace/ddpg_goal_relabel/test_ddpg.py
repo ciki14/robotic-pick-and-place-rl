@@ -178,7 +178,7 @@ class ReplayTests(unittest.TestCase):
     def test_per_runs_from_first_update_and_her_generation_stops_at_cutoff(self):
         terminal = grasp_path("place")[-1]
         for obs in (terminal.obs, terminal.next_obs):
-            obs["desired_goal"][:2] = .074
+            obs["desired_goal"][:2] = .046
         # This first hit is inside the goal radius and over 5 cm from the carry start.
         terminal.next_obs["observation"][[0, 1, 7, 8]] = .04
         terminal.next_obs["achieved_goal"][:2] = .04
@@ -201,6 +201,8 @@ class ReplayTests(unittest.TestCase):
                     reports = [json.loads(line) for line in log]
                 self.assertGreaterEqual(len(reports), 2)
                 self.assertEqual(generator.call_count, limit)
+                if limit:
+                    self.assertEqual(generator.call_args.kwargs["goal_tolerance"], .01)
                 for row in reports:
                     self.assertEqual(row["generation_attempted"], row["episode_number"] <= limit)
                     self.assertEqual(row["keep_probability"], float(row["episode_number"] <= limit))
@@ -233,6 +235,7 @@ class ReplayTests(unittest.TestCase):
                 self.assertEqual(per_sample.call_count, episodes[-1]["updates"])
                 self.assertEqual(write_priorities.call_count, per_sample.call_count)
                 actor = load_actor(Path(tmp) / "final.pt")
+                self.assertEqual(actor.goal_tolerance, .01)
                 self.assertFalse(actor.actor_use_time)
                 self.assertEqual(actor.output_activation, "softsign")
                 self.assertEqual((actor.reward_weights.pick_collision, actor.reward_weights.timeout), (1., 25.))

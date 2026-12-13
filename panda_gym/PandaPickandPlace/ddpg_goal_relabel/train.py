@@ -60,7 +60,7 @@ DEFAULTS = {
     "her_pick_jitter_min_excursion": DEFAULT_JITTER_MIN_EXCURSION,
     "her_pick_jitter_max_net_ratio": DEFAULT_JITTER_MAX_NET_RATIO,
     "max_her_fraction": DEFAULT_MAX_HER_FRACTION, "protect_her_buffer": True, "protect_demo_buffer": True,
-    "steps": MAX_TRAINING_STEPS, "episode_horizon": DEFAULT_EPISODE_HORIZON,
+    "steps": MAX_TRAINING_STEPS, "episode_horizon": DEFAULT_EPISODE_HORIZON, "goal_tolerance": 0.01,
     "seed": 42, "batch_size": 128, "buffer_size": 100000,
     "per_alpha": 0.6, "per_beta": 0.4, "per_epsilon": 1e-6,
     "actor_lr": 3e-4, "critic_lr": 5e-4, "gamma": 0.99, "tau": 0.005,
@@ -206,6 +206,7 @@ def save_checkpoint(path, agent, steps, episodes, args, her_strategy, algorithm=
         "algorithm": algorithm, "state_dim": STATE_DIM, "observation_layout": INPUT_LAYOUT,
         "hidden_sizes": HIDDEN_SIZES, "head_geometry": agent.actor.head_geometry, "steps": steps, "episodes": episodes,
         "episode_horizon": args.episode_horizon, "her_strategy": her_strategy,
+        "goal_tolerance": args.goal_tolerance,
         "actor_use_time": agent.actor.actor_use_time,
         "release_penalty_mode": args.release_penalty_mode, "weights": asdict(args.weights),
         "output_activation": agent.actor.output_activation,
@@ -297,7 +298,7 @@ def train(args, *, algorithm="DDPG"):
     torch.set_num_threads(1)
     replay_seed, noise_seed = np.random.SeedSequence(args.seed).spawn(2)
     replay = ReplayBuffer(args.buffer_size, np.random.default_rng(replay_seed), alpha=args.per_alpha,
-                          epsilon=args.per_epsilon, head_geometry=args.head_geometry,
+                          epsilon=args.per_epsilon, head_geometry=args.head_geometry, goal_tolerance=args.goal_tolerance,
                           max_her_fraction=args.max_her_fraction, protect_her=args.protect_her_buffer,
                           protect_demo=args.protect_demo_buffer)
     noise = OUNoise(noise_seed, sigma=args.noise_sigma, theta=args.noise_theta)
@@ -313,6 +314,8 @@ def train(args, *, algorithm="DDPG"):
     args.weights = RewardWeights(**{f.name: getattr(args, "weight_" + f.name) for f in fields(RewardWeights)})
     env_id = "PandaPickAndPlaceDense-v3" if args.reward == "dense" else "PandaPickAndPlace-v3"
     saved = load_resume(args.out, algorithm) if args.resume else None
+    if saved is not None and saved.get("goal_tolerance", 0.05) != args.goal_tolerance:
+        raise ValueError("The training checkpoint and config disagree on the placement tolerance.")
     if saved is not None and saved.get("actor_use_time", True) != args.actor_use_time:
         raise ValueError("The training checkpoint and config disagree on the actor's time input.")
     if saved is not None and saved.get("output_activation", "tanh") != args.output_activation:
@@ -401,6 +404,7 @@ def train(args, *, algorithm="DDPG"):
         with ExitStack() as stack:
             stop = stack.enter_context(interrupted())
             env = stack.enter_context(closing(make_env(env_id, weights=args.weights, episode_horizon=args.episode_horizon,
+                                                      goal_tolerance=args.goal_tolerance,
                                                       release_penalty_mode=args.release_penalty_mode,
                                                       render_mode="human" if args.render else "rgb_array")))
             scene = begin_collection_episode(env, args, run, her_strategy,
@@ -449,7 +453,7 @@ def train(args, *, algorithm="DDPG"):
                 save_resume(args.out, algorithm, {
                     "steps": run.steps, "progress": asdict(run), "scene": scene_state(scene),
                     "recent_episodes": recent.snapshot(),
-                    "actor_use_time": args.actor_use_time,
+                    "actor_use_time": args.actor_use_time, "goal_tolerance": args.goal_tolerance,
                     "agent": (agent.state_dict() if algorithm == "TD3" else
                               {name: getattr(agent, name).state_dict() for name in TRAINING_COMPONENTS}),
                     "output_activation": args.output_activation,
@@ -695,6 +699,7 @@ def main(argv=None, *, algorithm="DDPG"):
                         help="Maximum number of distinct achieved goals sampled from a real carry segment.")
     parser.add_argument("--steps", "--max-steps", type=int,
                         help="Cumulative real environment step limit, including steps before resuming.")
+    parser.add_argument("--goal-tolerance", type=float, help="3D center distance in metres for placement and future HER.")
     parser.add_argument("--episode-horizon", type=int, help="Maximum number of real control actions per episode.")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--batch-size", type=int)
@@ -743,6 +748,8 @@ def main(argv=None, *, algorithm="DDPG"):
     if (not 0 <= args.aligned_start_probability <= 1 or not 0 <= args.aligned_hold_closed_probability <= 1
             or args.aligned_start_anneal_episodes < 0):
         parser.error("Use aligned-start and hold-closed probabilities in [0, 1] and a nonnegative annealing interval.")
+    if not 0 < args.goal_tolerance < math.inf:
+        parser.error("--goal-tolerance must be a positive finite distance in metres.")
     if not args.device.startswith("cuda"):
         parser.error("Training requires a CUDA device.")
     if min(args.seed, args.her_generation_episodes, args.her_pick_prefixes_per_episode,

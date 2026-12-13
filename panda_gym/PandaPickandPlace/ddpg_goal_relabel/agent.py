@@ -73,6 +73,7 @@ def load_actor(path, device="cpu"):
                   output_activation=checkpoint.get("output_activation", "tanh")).to(device)
     actor.load_state_dict(checkpoint["actor"])
     actor.release_penalty_mode = checkpoint.get("release_penalty_mode", OFF_TARGET_RELEASE)
+    actor.goal_tolerance = checkpoint.get("goal_tolerance", 0.05)
     actor.reward_weights = RewardWeights(**checkpoint.get("weights", {}))
     return actor.eval()
 

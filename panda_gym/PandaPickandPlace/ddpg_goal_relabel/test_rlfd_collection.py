@@ -153,6 +153,7 @@ class RLfDCollectionTests(unittest.TestCase):
                 snapshot = collect(directory, horizon + 1, horizon, 1, "--aligned-start-probability", "1",
                                    "--aligned-hold-closed-probability", "0", "--max-her-fraction", ".8")
             pick_her.assert_not_called()
+            goal_tolerance = json.loads((directory / "config.json").read_text(encoding="utf-8"))["goal_tolerance"]
             report, = json_rows(directory / "her_episodes.jsonl")
             row, = json_rows(directory / "progress.jsonl")
             weights = RewardWeights(**json.loads((directory / "config.json").read_text(encoding="utf-8"))["weights"])
@@ -201,7 +202,7 @@ class RLfDCollectionTests(unittest.TestCase):
         # Replay the executed commands in a second simulator and verify both data sources.
         goal = np.asarray(path["goal_xyz"], dtype=np.float32)
         self.assertGreater(np.linalg.norm(goal - path["initial_box_xyz"]), GOAL_RADIUS)
-        with closing(make_env(episode_horizon=horizon, weights=weights)) as env:
+        with closing(make_env(episode_horizon=horizon, goal_tolerance=goal_tolerance, weights=weights)) as env:
             obs = Scene(env, row["reset_seed"], 1).obs
             for step, i in enumerate(real[:horizon], 1):
                 env.record_carry_substeps = bool(obs["holding"][0])
@@ -224,7 +225,7 @@ class RLfDCollectionTests(unittest.TestCase):
                     self.assertTrue(info["carry_continuous"])
                     j = her[step - grasp_step - 1]
                     hit = next(((elapsed, frame) for elapsed, frame, eligible in info["carry_substeps"]
-                                if eligible and np.linalg.norm(frame["achieved_goal"] - goal) < GOAL_RADIUS), None)
+                                if eligible and np.linalg.norm(frame["achieved_goal"] - goal) < goal_tolerance), None)
                     elapsed, end = hit if hit else (info["step_duration"], after)
                     for stored, frame in ((states[j], obs), (next_states[j], end)):
                         np.testing.assert_array_equal(stored, encode({**frame, "desired_goal": goal}, head_geometry="both"))
