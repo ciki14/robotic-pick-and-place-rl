@@ -6,3 +6,12 @@ runs/
 *.pth
 *.npy
 *.zip
+
+.venv/
+.env
+.pytest_cache/
+.DS_Store
+!demo/td3-470k-actor.pt
+/rollout.gif
+/early-practice/**/data/
+/early-practice/**/models/

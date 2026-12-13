@@ -54,16 +54,17 @@ def parse_run_args(parser, argv, algorithm):
     for name, old_value in (("weight_pick_collision", 0.0), ("aligned_hold_closed_probability", 0.0),
                             ("protect_her_buffer", True), ("protect_demo_buffer", False),
                             ("noise_theta", 0.15), ("noise_anneal_steps", 0),
-                            ("actor_use_time", True), ("output_activation", "tanh"), ("episode_horizon", 100),
+                            ("actor_use_time", True), ("episode_horizon", 100),
                             ("release_penalty_mode", LEGACY_RELEASE_PENALTY_MODE),
                             ("her_pick_keep_probability", 1.0), ("her_place_keep_probability", 1.0),
                             ("her_pick_generation_episodes", None), ("her_place_generation_episodes", None),
-                            ("her_pick_filter_jitter", False), ("pick_demo_probability", 0.0),
+                            ("her_pick_filter_jitter", False), ("output_activation", "tanh"), ("mc", True),
+                            ("pick_demo_probability", 0.0),
                             ("pick_demo_max_grasps", 0)):
         if name in vars(args) and name not in config:
             saved[name] = old_value
     args = parser.parse_args(argv, namespace=argparse.Namespace(**saved))
-    adjustable = {"steps", "render", "device", "checkpoint_every", "protect_demo_buffer",
+    adjustable = {"steps", "render", "device", "checkpoint_every", "protect_demo_buffer", "mc",
                   "noise_sigma_end", "noise_anneal_steps"}
     for name in saved.keys() - adjustable:
         if getattr(args, name) != saved[name]:

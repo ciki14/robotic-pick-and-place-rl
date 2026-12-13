@@ -1,105 +1,41 @@
-import argparse
+"""Observation encoding, simulator state and replay helpers shared by both agents."""
 
 import json
 
-import os
-
-import random
-
-import sys
-
-import time
-
-from contextlib import ExitStack, closing
-
-from dataclasses import asdict, fields
-
-from pathlib import Path
-
-from tempfile import mkdtemp
-
 import numpy as np
-
 import torch
-
 from torch import nn
 
-from torch.distributions import Normal
-
-from torch.nn import functional as F
-
 if __package__:
-    from .aligned_reset import try_aligned_start
-    from .action_bounds import (ARM_STEP_METERS, GRIPPER_STEP_METERS, HER_BOUND_ROUNDOFF, MAX_APERTURE, WORKSPACE_HIGH,
-                                WORKSPACE_LOW, action_bounds, bounds_numpy)
-    from .episode_clock import DEFAULT_EPISODE_HORIZON, episode_progress
-    from .episode_rates import RecentEpisodes, format_prefix, format_recent
-    from .relative_geometry import HEAD_GEOMETRY_DIMS, relative_head_features
-    from .reward_rules import DEFAULT_RELEASE_PENALTY_MODE, DEFAULT_WEIGHTS, LEGACY_RELEASE_PENALTY_MODE, RewardWeights
-    from .synthetic import GOAL_RADIUS, HER_OBJECT_START, generate
     from . import training_resume as resume_io
+    from .aligned_reset import try_aligned_start
+    from .action_bounds import (ARM_STEP_METERS, HER_BOUND_ROUNDOFF, action_bounds, bounds_numpy)
+    from .episode_clock import DEFAULT_EPISODE_HORIZON
+    from .relative_geometry import HEAD_GEOMETRY_DIMS, relative_head_features
+    from .synthetic import GOAL_RADIUS, generate
 else:
-    from aligned_reset import try_aligned_start
-    from action_bounds import (ARM_STEP_METERS, GRIPPER_STEP_METERS, HER_BOUND_ROUNDOFF, MAX_APERTURE, WORKSPACE_HIGH,
-                               WORKSPACE_LOW, action_bounds, bounds_numpy)
-    from episode_clock import DEFAULT_EPISODE_HORIZON, episode_progress
-    from episode_rates import RecentEpisodes, format_prefix, format_recent
-    from relative_geometry import HEAD_GEOMETRY_DIMS, relative_head_features
-    from reward_rules import DEFAULT_RELEASE_PENALTY_MODE, DEFAULT_WEIGHTS, LEGACY_RELEASE_PENALTY_MODE, RewardWeights
-    from synthetic import GOAL_RADIUS, HER_OBJECT_START, generate
     import training_resume as resume_io
+    from aligned_reset import try_aligned_start
+    from action_bounds import (ARM_STEP_METERS, HER_BOUND_ROUNDOFF, action_bounds, bounds_numpy)
+    from episode_clock import DEFAULT_EPISODE_HORIZON
+    from relative_geometry import HEAD_GEOMETRY_DIMS, relative_head_features
+    from synthetic import GOAL_RADIUS, generate
 
-HERE = Path(__file__).resolve().parent
-
-MAX_TRAINING_STEPS = 409600  # Total real environment steps when running this file without arguments.
-
-ALIGNED_START_PROBABILITY = 0.5
 
 ALIGNED_START_ANNEAL_EPISODES = 500
-
 HER_MAX_PROBABILITY = 1.0  # Probability of retaining each eligible HER trajectory in the first real episode.
-
-HER_ANNEAL_EPISODES = 500  # Completed real episodes across all workers when the retention probability reaches zero.
-
 LEGACY_STATE_DIM = 24
-
 SIZE_STATE_DIM = 27
-
 CLOCK_STATE_DIM = 28
-
 RELATIVE_STATE_DIM = 33
-
 STATE_DIM = 27
-
 INPUT_LAYOUT = "grasp_bit_size_time"
-
 TASK_POSITION_MULTIPLIER = 50.0  # from 0.1 * metres to units of 0.20 metres
-
 ACTION_DIM = 4
-
 HIDDEN_SIZES = (256, 128, 64)
-
-MIN_STD, MAX_STD = 0.12, 0.70
-
-BOUNDED_HEAD = "bounded_independent"
-
 ARM_INIT_GAIN = 0.01
-
 NEUTRAL_MARGIN = 0.05
-
-BOUNDED_ACTION_SPEC = {
-    "distribution": "independent_censored_normal_v1",
-    "workspace_low_m": list(WORKSPACE_LOW), "workspace_high_m": list(WORKSPACE_HIGH),
-    "aperture_range_m": [0.0, MAX_APERTURE],
-    "arm_step_m": ARM_STEP_METERS, "gripper_step_m": GRIPPER_STEP_METERS,
-    "initial_arm_mean_gain_multiplier": ARM_INIT_GAIN, "neutral_margin_fraction": NEUTRAL_MARGIN,
-}
-
 PICK, PLACE = 0, 1
-
-START_METRICS = tuple(f"{kind}_{metric}" for kind in ("natural", "aligned")
-                      for metric in ("steps", "episodes", "reached", "grasps", "places"))
-
 HER_STAGE_DEFINITIONS = {
     "reached": "Wrist within 5 cm of the box at the end of an approach or grasp action.",
     "grasped": "Verified grasp event changing the holding flag from false to true.",
@@ -107,10 +43,8 @@ HER_STAGE_DEFINITIONS = {
     "carried": "Held box centre displaced horizontally by at least 2 cm from its position at grasp.",
     "placed": "Place event with the held box inside the relabelled goal radius.",
 }
-
 HER_REJECTION_REASONS = ("sweep_collision", "close_collision", "carry_collision", "no_grasp", "no_candidate",
                          "unverified", "action_bounds")
-
 HER_METRICS = ("her_source_episodes", "her_sources_with_output", "her_sources_without_output", "her_trajectories",
                "her_anneal_skipped_episodes",
                "her_eligible_trajectories", "her_schedule_skipped", "her_replay_quota_skipped",
@@ -118,6 +52,7 @@ HER_METRICS = ("her_source_episodes", "her_sources_with_output", "her_sources_wi
                "fake_collisions", "fake_sweep_collisions", "fake_close_collisions", "fake_carry_collisions",
                "her_grasp_without_place", *(f"her_rejected_{reason}" for reason in HER_REJECTION_REASONS),
                *(f"her_ppo_{stage}_trajectories" for stage in HER_STAGE_DEFINITIONS))
+
 
 class SpatialInputs(nn.Module):
     """Scale absolute coordinates for the MLP while retaining the encoded physical state."""
@@ -136,6 +71,7 @@ class SpatialInputs(nn.Module):
 
     def forward(self, state):
         return state if self.multiplier is None else state * self.multiplier
+
 
 def encode(obs, mode=None, state_dim=None, *, head_geometry="none"):
     """Encode the measured grasp state. Explicit mode arguments reproduce historical checkpoint inputs."""
@@ -175,6 +111,7 @@ def encode(obs, mode=None, state_dim=None, *, head_geometry="none"):
     to_goal = (obs["desired_goal"] - cube) / ARM_STEP_METERS
     return np.concatenate((original, size, to_cube, to_goal)).astype(np.float32, copy=False)
 
+
 def positive_contacts(env):
     robot = env.unwrapped.robot
     sim = robot.sim
@@ -182,6 +119,7 @@ def positive_contacts(env):
                                                    bodyB=sim._bodies_idx["object"])
     links = {p[3] for p in contacts if p[9] > 0}
     return all(int(link) in links for link in robot.fingers_indices)
+
 
 def donor_frame(env, obs):
     frame = {key: np.copy(value) for key, value in obs.items()}
@@ -191,15 +129,18 @@ def donor_frame(env, obs):
         frame["gripper_quat"] = np.asarray(pose[1], dtype=np.float64)
     return frame
 
+
 def training_start(args):
     if getattr(args, "aligned_start_probability", 0.0) and args.aligned_start_anneal_episodes:
         return "linearly_annealed_aligned_starts"
     return "natural_reset"
 
+
 def aligned_probability(completed_episodes, initial_probability, anneal_episodes):
     if anneal_episodes == 0:
         return 0.0
     return initial_probability * max(0.0, 1.0 - completed_episodes / anneal_episodes)
+
 
 class Scene:
     """One real simulator, with a reproducible stream of initially unsolved goals."""
@@ -276,8 +217,10 @@ class Scene:
         self.grasped |= contact and self.previous_contact and lifted
         self.previous_contact = contact
 
+
 def _confirmed_grasp(item):
     return item.event == "grasp" and not item.obs["holding"][0] and bool(item.next_obs["holding"][0])
+
 
 def hindsight_stage_steps(path):
     """First one-based synthetic action completing each milestone on a verified path."""
@@ -302,6 +245,7 @@ def hindsight_stage_steps(path):
                 steps.setdefault("placed", item.episode_step)
     return steps
 
+
 def _actions_in_support(path):
     pose = np.stack([t.obs["observation"] for t in path])
     physical_low, physical_high = bounds_numpy(pose[:, :3], pose[:, 6])
@@ -315,6 +259,7 @@ def _actions_in_support(path):
     actions = torch.from_numpy(commands)
     low, high = action_bounds(states)
     return bool(((low - HER_BOUND_ROUNDOFF <= actions) & (actions <= high + HER_BOUND_ROUNDOFF)).all())
+
 
 def _accepted_hindsight(items, diagnostics=None, *, bounded_actions=False):
     """Keep or reject whole candidates. Older unmarked records use a clock reset as their boundary."""
@@ -338,12 +283,14 @@ def _accepted_hindsight(items, diagnostics=None, *, bounded_actions=False):
         if diagnostics is not None:
             diagnostics[reason] = diagnostics.get(reason, 0) + 1
 
+
 def her_keep_probability(episode_number, anneal_episodes, max_probability=HER_MAX_PROBABILITY):
     """Cosine retention by one-based completed real episode, pooled across environments."""
     if episode_number >= anneal_episodes:
         return 0.0
     progress = (episode_number - 1) / (anneal_episodes - 1)
     return float(max_probability * 0.5 * (1.0 + np.cos(np.pi * progress)))
+
 
 def record_hindsight(hindsight, items, counts, diagnostics=None, *, keep_probability=1.0,
                      selection_rng=None, skipped_paths=None, bounded_actions=False,
@@ -383,6 +330,7 @@ def record_hindsight(hindsight, items, counts, diagnostics=None, *, keep_probabi
     counts["her_trajectories"] += len(selected)
     hindsight.extend(selected)
     return [t for path in selected for t in path]
+
 
 def hindsight_episode_report(scene, items, diagnostics=None, *, skipped_paths=(), quota_skipped_paths=()):
     """Report accepted trajectories in world XYZ metres and rejected candidate counts for one source."""
@@ -424,6 +372,7 @@ def hindsight_episode_report(scene, items, diagnostics=None, *, skipped_paths=()
             "replay_quota_skipped": len(quota_skipped_paths),
             "trajectories": trajectories, "rejected_candidates": rejected}
 
+
 def record_skipped_hindsight(scene, completed, episode_number, counts, log, **stage_probabilities):
     counts["her_anneal_skipped_episodes"] += 1
     if log is None:
@@ -438,6 +387,7 @@ def record_skipped_hindsight(scene, completed, episode_number, counts, log, **st
               "source_start_kind": getattr(scene, "start_kind", "natural"),
               "source_aligned_start_probability": getattr(scene, "start_probability", 0.0)}
     log.write(json.dumps(report, allow_nan=False) + "\n")
+
 
 def finish_hindsight(scene, completed, args, hindsight, counts, log, *, episode_number,
                      keep_probability=None, admit_path=None):
@@ -468,6 +418,7 @@ def finish_hindsight(scene, completed, args, hindsight, counts, log, *, episode_
         report["source_start_kind"] = getattr(scene, "start_kind", "natural")
         report["source_aligned_start_probability"] = getattr(scene, "start_probability", 0.0)
         log.write(json.dumps(report, allow_nan=False) + "\n")
+
 
 def encode_hindsight(hindsight, device, *, bounded_actions=False, head_geometry="none"):
     """Encode complete verified candidates with their own rewards, terminals and trace boundaries."""
@@ -509,6 +460,7 @@ def encode_hindsight(hindsight, device, *, bounded_actions=False, head_geometry=
         commands = torch.where(commands <= physical_low, low,
                                torch.where(commands >= physical_high, high, interior))
     return rollout, commands
+
 
 def write_json(path, data):
     tmp = path.with_suffix(".tmp")
