@@ -13,9 +13,16 @@ from goal_relabel_trial.reward_rules import OFF_TARGET_RELEASE, RewardWeights
 from goal_relabel_trial.train import ACTION_DIM, ARM_INIT_GAIN, HIDDEN_SIZES, NEUTRAL_MARGIN, STATE_DIM, SpatialInputs
 
 
+OUTPUT_ACTIVATIONS = ("tanh", "softsign")
+DEFAULT_OUTPUT_ACTIVATION = "softsign"
+
+
 class Actor(nn.Module):
-    def __init__(self, head_geometry="none", *, actor_use_time=False):
+    def __init__(self, head_geometry="none", *, output_activation=DEFAULT_OUTPUT_ACTIVATION, actor_use_time=False):
         super().__init__()
+        if output_activation not in OUTPUT_ACTIVATIONS:
+            raise ValueError(f"Unknown actor output activation {output_activation!r}. Expected one of {OUTPUT_ACTIVATIONS}.")
+        self.output_activation = output_activation
         self.head_geometry = head_geometry
         self.encoded_dim = STATE_DIM + HEAD_GEOMETRY_DIMS[head_geometry]
         first, second, third = HIDDEN_SIZES
@@ -46,7 +53,8 @@ class Actor(nn.Module):
         x = F.leaky_relu(self.norm3(self.fc3(x)))
         if self.head_geometry != "none":
             x = torch.cat((x, state[..., STATE_DIM:]), dim=-1)
-        command = torch.tanh(self.fc4(x))
+        logits = self.fc4(x)
+        command = torch.tanh(logits) if self.output_activation == "tanh" else F.softsign(logits)
         low, high = action_bounds(state)
         span = high - low
         neutral = torch.zeros_like(low).clamp(low + NEUTRAL_MARGIN * span, high - NEUTRAL_MARGIN * span)
@@ -61,7 +69,8 @@ def load_actor(path, device="cpu"):
     if checkpoint.get("algorithm") != "DDPG":
         raise ValueError(f"Expected a DDPG checkpoint in {path}")
     actor = Actor(head_geometry=checkpoint.get("head_geometry", "none"),
-                  actor_use_time=checkpoint.get("actor_use_time", True)).to(device)
+                  actor_use_time=checkpoint.get("actor_use_time", True),
+                  output_activation=checkpoint.get("output_activation", "tanh")).to(device)
     actor.load_state_dict(checkpoint["actor"])
     actor.release_penalty_mode = checkpoint.get("release_penalty_mode", OFF_TARGET_RELEASE)
     actor.reward_weights = RewardWeights(**checkpoint.get("weights", {}))
@@ -117,11 +126,13 @@ class OUNoise:
 
 
 class DDPG:
-    def __init__(self, device, actor_lr, critic_lr, gamma, tau, *, head_geometry="none", actor_use_time=False):
+    def __init__(self, device, actor_lr, critic_lr, gamma, tau, *, head_geometry="none",
+                 output_activation=DEFAULT_OUTPUT_ACTIVATION, actor_use_time=False):
         self.device = torch.device(device)
         self.gamma = gamma
         self.tau = tau
-        self.actor = Actor(head_geometry=head_geometry, actor_use_time=actor_use_time).to(self.device)
+        self.actor = Actor(head_geometry=head_geometry, output_activation=output_activation,
+                           actor_use_time=actor_use_time).to(self.device)
         self.critic = Critic().to(self.device)
         self.target_actor = deepcopy(self.actor).eval().requires_grad_(False)
         self.target_critic = deepcopy(self.critic).eval().requires_grad_(False)

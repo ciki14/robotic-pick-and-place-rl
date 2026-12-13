@@ -234,17 +234,39 @@ class ReplayTests(unittest.TestCase):
                 self.assertEqual(write_priorities.call_count, per_sample.call_count)
                 actor = load_actor(Path(tmp) / "final.pt")
                 self.assertFalse(actor.actor_use_time)
+                self.assertEqual(actor.output_activation, "softsign")
+                self.assertEqual((actor.reward_weights.pick_collision, actor.reward_weights.timeout), (1., 25.))
                 self.assertEqual(actor.head_geometry, "both")
                 self.assertEqual(actor.release_penalty_mode, "gripper_actions")
                 self.assertEqual(actor.reward_weights.grasp, 10.)
 
 
 class NetworkTests(unittest.TestCase):
+    def test_softsign_default_and_legacy_tanh_before_action_scaling(self):
+        state = torch.zeros(STATE_DIM)
+        state[2], state[6] = .01, .004  # Interior wrist position and half-open jaws.
+        low, high = action_bounds(state)
+        logits = torch.tensor([-12., -2., 2., 12.])
+        for kwargs, expected in (({}, "softsign"), ({"output_activation": "tanh"}, "tanh")):
+            agent = DDPG("cpu", .001, .001, .99, .01, **kwargs)
+            self.assertEqual(agent.target_actor.output_activation, expected)
+            actor = agent.actor
+            with torch.no_grad():
+                actor.fc4.weight.zero_()
+                actor.fc4.bias.copy_(logits)
+            normalized = actor(state) / ((high - low) / 2)
+            if expected == "softsign":
+                torch.testing.assert_close(normalized, logits / (1 + logits.abs()))
+                normalized.sum().backward()
+                torch.testing.assert_close(actor.fc4.bias.grad, 1 / (1 + logits.abs()).square())
+            else:
+                torch.testing.assert_close(normalized, logits.tanh())
+
     def test_ddpg_geometry_enters_the_final_layer_including_for_saved_models(self):
         with tempfile.TemporaryDirectory() as tmp:
             for mode, extra_width in (("none", 0), ("position", 6), ("orientation", 6), ("both", 12)):
                 with self.subTest(mode=mode):
-                    actor = Actor(head_geometry=mode)
+                    actor = Actor(head_geometry=mode, output_activation="tanh")
                     states = torch.randn(2, STATE_DIM + extra_width)
                     states[:, :STATE_DIM] = 0.
                     captured = []
@@ -259,6 +281,7 @@ class NetworkTests(unittest.TestCase):
                     path = Path(tmp) / "model.pt"
                     torch.save(checkpoint, path)
                     loaded = load_actor(path)
+                    self.assertEqual(loaded.output_activation, "tanh")
                     self.assertEqual(loaded.release_penalty_mode, "off_target_release")
                     torch.testing.assert_close(loaded(states), expected, atol=0, rtol=0)
 

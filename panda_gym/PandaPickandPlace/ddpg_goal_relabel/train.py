@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE.parent) not in sys.path:
     sys.path.insert(0, str(HERE.parent))
 
-from ddpg_goal_relabel.agent import DDPG, OUNoise
+from ddpg_goal_relabel.agent import DEFAULT_OUTPUT_ACTIVATION, OUTPUT_ACTIVATIONS, DDPG, OUNoise
 from ddpg_goal_relabel.hindsight import finish_ddpg_hindsight, pick_jitter_stats, stage_keep_probabilities
 from ddpg_goal_relabel.pick_demo import ready_for_handoff, scripted_approach_action, scripted_pick_action
 from ddpg_goal_relabel.pick_motion import (DEFAULT_JITTER_MAX_NET_RATIO, DEFAULT_JITTER_MIN_EXCURSION,
@@ -48,6 +48,7 @@ DEFAULT_NOISE_SIGMA_END = 0.03
 # Editable training defaults. The CLI and the notebook accept the same keys.
 DEFAULTS = {
     "reward": "sparse", "head_geometry": "both", "actor_use_time": False,
+    "output_activation": DEFAULT_OUTPUT_ACTIVATION,
     "pick_demo_probability": 1.0, "pick_demo_max_grasps": None,
     "aligned_start_probability": 0.5, "aligned_start_anneal_episodes": 500,
     "aligned_hold_closed_probability": 0.5,  # Per confirmed policy grasp after an approach.
@@ -67,8 +68,8 @@ DEFAULTS = {
     "noise_anneal_steps": min(600_000, MAX_TRAINING_STEPS * 3 // 4),
     "device": "cuda:0", "render": False, "checkpoint_every": 10000,
     "weight_arm": 0.5, "weight_gripper": 0.1, "weight_time": 0.25, "weight_collision": 0.0,
-    "weight_pick_collision": 5.0, "weight_grasp": 10.0, "weight_place": 20.0,
-    "weight_distance": 1.0, "weight_timeout": 20.0, "weight_drop": 15.0,
+    "weight_pick_collision": 1.0, "weight_grasp": 10.0, "weight_place": 20.0,
+    "weight_distance": 1.0, "weight_timeout": 25.0, "weight_drop": 15.0,
 }
 
 RLFD_STRATEGY = "rlfd_pick_future_place"
@@ -203,6 +204,7 @@ def save_checkpoint(path, agent, steps, episodes, args, her_strategy):
         "hidden_sizes": HIDDEN_SIZES, "head_geometry": agent.actor.head_geometry, "steps": steps, "episodes": episodes,
         "episode_horizon": args.episode_horizon, "her_strategy": her_strategy,
         "actor_use_time": agent.actor.actor_use_time,
+        "output_activation": agent.actor.output_activation,
         "release_penalty_mode": args.release_penalty_mode, "weights": asdict(args.weights),
         "actor": agent.actor.state_dict(), "critic": agent.critic.state_dict(),
         "target_actor": agent.target_actor.state_dict(), "target_critic": agent.target_critic.state_dict(),
@@ -298,12 +300,14 @@ def train(args):
                           protect_demo=args.protect_demo_buffer)
     noise = OUNoise(noise_seed, sigma=args.noise_sigma, theta=args.noise_theta)
     agent = DDPG(device, args.actor_lr, args.critic_lr, args.gamma, args.tau, head_geometry=args.head_geometry,
-                 actor_use_time=args.actor_use_time)
+                 output_activation=args.output_activation, actor_use_time=args.actor_use_time)
     args.weights = RewardWeights(**{f.name: getattr(args, "weight_" + f.name) for f in fields(RewardWeights)})
     env_id = "PandaPickAndPlaceDense-v3" if args.reward == "dense" else "PandaPickAndPlace-v3"
     saved = load_resume(args.out, "DDPG") if args.resume else None
     if saved is not None and saved.get("actor_use_time", True) != args.actor_use_time:
         raise ValueError("The training checkpoint and config disagree on the actor's time input.")
+    if saved is not None and saved.get("output_activation", "tanh") != args.output_activation:
+        raise ValueError("The training checkpoint and config disagree on the actor's output activation.")
     her_strategy = saved.get("her_strategy", "legacy") if saved is not None else DEFAULT_STRATEGY
     approach = her_strategy == APPROACH_STRATEGY
     if her_strategy not in ("legacy", PICK_HER_STRATEGY, RLFD_STRATEGY, ALIGNED_RLFD_STRATEGY, APPROACH_STRATEGY):
@@ -416,6 +420,7 @@ def train(args):
                     "steps": run.steps, "progress": asdict(run), "scene": scene_state(scene),
                     "recent_episodes": recent.snapshot(),
                     "actor_use_time": args.actor_use_time,
+                    "output_activation": agent.actor.output_activation,
                     "agent": {name: getattr(agent, name).state_dict() for name in TRAINING_COMPONENTS},
                     "replay": replay.state_dict(), "rng": capture_rng(device),
                     "noise_state": noise.state, "noise_rng": noise.rng.bit_generator.state,
@@ -623,6 +628,8 @@ def main(argv=None):
                         help="Require a verified HER path or a real grasp transition to replace a scripted transition.")
     parser.add_argument("--head-geometry", choices=tuple(HEAD_GEOMETRY_DIMS),
                         help="Relative position and/or orientation features concatenated at the action head.")
+    parser.add_argument("--output-activation", choices=OUTPUT_ACTIVATIONS,
+                        help="Actor output activation before mapping to the legal action range.")
     parser.add_argument("--synthetic", action=argparse.BooleanOptionalAction,
                         help="Enable future-goal place HER. Real pick demonstrations have independent controls.")
     parser.add_argument("--her-keep-probability", "--her-max-probability", type=float,

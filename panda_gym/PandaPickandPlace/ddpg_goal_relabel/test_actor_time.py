@@ -54,7 +54,8 @@ class ActorTimeTests(unittest.TestCase):
             path = Path(tmp) / "policy.pt"
             for tag in (None, True, False):
                 with self.subTest(actor_use_time=tag):
-                    checkpoint = {"algorithm": "DDPG", "head_geometry": "both", "actor": reference.state_dict()}
+                    checkpoint = {"algorithm": "DDPG", "head_geometry": "both", "actor": reference.state_dict(),
+                                  "output_activation": reference.output_activation}
                     if tag is not None:
                         checkpoint["actor_use_time"] = tag
                     torch.save(checkpoint, path)

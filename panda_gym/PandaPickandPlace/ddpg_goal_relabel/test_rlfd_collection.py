@@ -15,7 +15,7 @@ from ddpg_goal_relabel.pick_demo import ready_for_handoff, scripted_approach_act
 from ddpg_goal_relabel.train import RLFD_STRATEGY, main
 from goal_relabel_trial.action_bounds import action_bounds
 from goal_relabel_trial.object_observation import make_env
-from goal_relabel_trial.reward_rules import reward_for_step
+from goal_relabel_trial.reward_rules import RewardWeights, reward_for_step
 from goal_relabel_trial.synthetic import GOAL_RADIUS
 from goal_relabel_trial.train import Scene, encode
 from goal_relabel_trial.training_resume import load_resume, save_resume
@@ -66,7 +66,7 @@ class RLfDCollectionTests(unittest.TestCase):
         self.assertFalse(natural["pick_demo_selected"])
         progress, replay = snapshot["progress"], snapshot["replay"]
         self.assertEqual((progress["pick_demo_attempts"], progress["approach_handoffs"]), (1, 0))
-        self.assertLessEqual(replay["columns"][2][0], -20)
+        self.assertLessEqual(replay["columns"][2][0], -25)
         np.testing.assert_array_equal(replay["demo_slots"], replay["real_fifo"][:1])
         self.assertEqual(len(replay["real_fifo"]), 2)
         self.assertEqual(replay["her_fifo"], [])
@@ -155,6 +155,7 @@ class RLfDCollectionTests(unittest.TestCase):
             pick_her.assert_not_called()
             report, = json_rows(directory / "her_episodes.jsonl")
             row, = json_rows(directory / "progress.jsonl")
+            weights = RewardWeights(**json.loads((directory / "config.json").read_text(encoding="utf-8"))["weights"])
         self.assertEqual(report["source_start_kind"], "assisted")
         self.assertTrue(report["source_pick_demo_selected"])
         self.assertFalse(report["source_hold_closed_selected"])
@@ -200,7 +201,7 @@ class RLfDCollectionTests(unittest.TestCase):
         # Replay the executed commands in a second simulator and verify both data sources.
         goal = np.asarray(path["goal_xyz"], dtype=np.float32)
         self.assertGreater(np.linalg.norm(goal - path["initial_box_xyz"]), GOAL_RADIUS)
-        with closing(make_env(episode_horizon=horizon)) as env:
+        with closing(make_env(episode_horizon=horizon, weights=weights)) as env:
             obs = Scene(env, row["reset_seed"], 1).obs
             for step, i in enumerate(real[:horizon], 1):
                 env.record_carry_substeps = bool(obs["holding"][0])
@@ -228,7 +229,8 @@ class RLfDCollectionTests(unittest.TestCase):
                     for stored, frame in ((states[j], obs), (next_states[j], end)):
                         np.testing.assert_array_equal(stored, encode({**frame, "desired_goal": goal}, head_geometry="both"))
                     np.testing.assert_array_equal(actions[j], actions[i])
-                    self.assertEqual(rewards[j], np.float32(reward_for_step(actions[i], elapsed, placed=bool(hit))))
+                    expected_reward = reward_for_step(actions[i], elapsed, placed=bool(hit), weights=weights)
+                    self.assertEqual(rewards[j], np.float32(expected_reward))
                     self.assertEqual(bool(hit), j == her[-1])
                     self.assertEqual(terminals[j], bool(hit))
                 obs = after

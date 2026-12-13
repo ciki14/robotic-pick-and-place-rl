@@ -297,9 +297,10 @@ class CollectionTests(unittest.TestCase):
             path = Path(tmp)
             main(["--out", tmp, "--steps", "6", "--batch-size", "16", "--buffer-size", "32",
                   "--episode-horizon", "5", "--aligned-start-probability", "0",
-                  "--aligned-hold-closed-probability", "0", "--weight-pick-collision", "0"])
+                  "--aligned-hold-closed-probability", "0", "--weight-pick-collision", "0",
+                  "--output-activation", "tanh", "--weight-timeout", "20"])
             config = json.loads((path / "config.json").read_text())
-            for name in ("her_strategy", "aligned_hold_closed_probability", "protect_her_buffer",
+            for name in ("her_strategy", "output_activation", "aligned_hold_closed_probability", "protect_her_buffer",
                          "weight_pick_collision", "her_pick_prefixes_per_episode", "her_future_goals_per_carry",
                          "noise_theta", "release_penalty_mode", "her_pick_keep_probability", "her_place_keep_probability",
                          "her_pick_generation_episodes", "her_place_generation_episodes"):
@@ -307,6 +308,7 @@ class CollectionTests(unittest.TestCase):
             (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
             checkpoint = load_resume(path, "DDPG")
             del checkpoint["her_strategy"]
+            del checkpoint["output_activation"]
             del checkpoint["progress"]["report_counts_from_step"]
             del checkpoint["progress"]["group_totals"]
             del checkpoint["recent_episodes"]
@@ -339,6 +341,9 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual(config["her_strategy"], "legacy")
             self.assertEqual(config["aligned_hold_closed_probability"], 0.)
             self.assertEqual(config["weight_pick_collision"], 0.)
+            self.assertEqual(config["weight_timeout"], 20.)
+            self.assertEqual(config["output_activation"], "tanh")
+            self.assertEqual(load_resume(path, "DDPG")["output_activation"], "tanh")
             self.assertTrue(config["protect_her_buffer"])
             self.assertEqual(config["release_penalty_mode"], "fall")
             self.assertEqual((config["her_pick_keep_probability"], config["her_place_keep_probability"]), (1., 1.))
