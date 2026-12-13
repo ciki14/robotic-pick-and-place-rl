@@ -38,6 +38,29 @@ def grasp_path(last_event):
                                 True, last_event, .04, 2, last_event == "timeout")]
 
 
+class ActorRegularizationTests(unittest.TestCase):
+    def test_penalty_applies_before_activation_and_uses_replay_weights(self):
+        states = torch.zeros(2, STATE_DIM)
+        weights = torch.tensor([1., .25])
+        for strength in (0., .001):
+            agent = DDPG("cpu", .001, .001, .99, .005, actor_logit_l2=strength)
+            with torch.no_grad():
+                agent.critic.fc4.weight.zero_()
+                agent.critic.fc4.bias.fill_(2.)
+                agent.actor.fc4.weight.zero_()
+                agent.actor.fc4.bias.copy_(torch.tensor([1., 2., -3., -700.]))
+            loss = agent._actor_loss(states, weights)
+            expected = weights.mean() * (-2. + strength * agent.actor.fc4.bias.square().sum())
+            torch.testing.assert_close(loss, expected)
+            loss.backward()
+            torch.testing.assert_close(agent.actor.fc4.bias.grad, 2 * strength * weights.mean() * agent.actor.fc4.bias)
+
+    def test_invalid_regularization_is_rejected(self):
+        for value in (-.01, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                DDPG("cpu", .001, .001, .99, .005, actor_logit_l2=value)
+
+
 class ReplayTests(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "DDPG resume test requires CUDA")
     def test_interrupted_mid_episode_matches_uninterrupted_training(self):

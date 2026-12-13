@@ -160,6 +160,17 @@ class CollectionTests(unittest.TestCase):
                 np.testing.assert_array_equal(action, policy)
         self.assertAlmostEqual(policy[3], .15, places=6)
 
+    def test_guided_grasp_ends_guidance_and_only_a_confirmed_grasp_can_arm_hold(self):
+        for grasped in (False, True):
+            scene = SimpleNamespace(seed=42, grasp_events=int(grasped), handoff_step=None, demo_steps=6,
+                                    hold_closed_selected=False, force_hold_active=False, approach_active=True)
+            obs = {"holding": [grasped]}
+            info = {"grasp_event": grasped, "collision": not grasped, "drop_event": False}
+            update_assistance(scene, np.array([0., 0., 0., -.2]), obs, info, True, 1.)
+            self.assertFalse(scene.approach_active)
+            self.assertEqual(scene.handoff_step, 6 if grasped else None)
+            self.assertEqual(scene.force_hold_active, grasped)
+
     def test_new_hold_is_armed_by_a_post_handoff_policy_grasp_and_clears_on_release(self):
         scene = SimpleNamespace(seed=42, grasp_events=1, handoff_step=None, hold_closed_selected=False,
                                 force_hold_active=False)
@@ -193,7 +204,9 @@ class CollectionTests(unittest.TestCase):
                 action[2] = min(.45, float(hi[2]))
                 action[3] = float(hi[3])
             else:
-                action[3] = float(lo[3])
+                gap = state[:3] - state[7:10]  # Positions are encoded at 0.1 times metres.
+                centered = np.linalg.norm(gap[:2]) <= .0004 and abs(gap[2]) < .0009
+                action[3] = float(lo[3] if centered else hi[3])
             return action
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(DDPG, "act", request_open_while_lifting):
@@ -209,7 +222,7 @@ class CollectionTests(unittest.TestCase):
                       *options])
             expected = load_resume(baseline, "DDPG")
             unforced = load_resume(free, "DDPG")
-            handoff = expected["scene"]["handoff_step"]  # Number of open scripted steps before the policy closes.
+            handoff = expected["scene"]["handoff_step"]  # Number of guided XYZ steps before the policy closes.
             self.assertGreater(handoff, 4)
             self.assertLess(handoff + 1, check_step)
             during_approach = load_resume(restored, "DDPG")

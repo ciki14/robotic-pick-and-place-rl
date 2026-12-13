@@ -72,6 +72,19 @@ class TD3AgentTests(unittest.TestCase):
         self.assertTrue((offset <= .12 * (high - low) / 2 + 1e-6).all())
         self.assertGreater(offset.max().item(), .1)
 
+    def test_logit_penalty_reaches_saturated_gripper_only_on_delayed_actor_update(self):
+        agent = new_agent(actor_logit_l2=.002)
+        with torch.no_grad():
+            agent.actor.fc4.weight.zero_()
+            agent.actor.fc4.bias.fill_(0.)
+            agent.actor.fc4.bias[3] = -700.
+        batch = make_batch()
+        self.assertIsNone(agent.update_with_td_errors(batch)[0])
+        self.assertIsNone(agent.actor.fc4.bias.grad)
+        loss = agent.update_with_td_errors(batch)[0]
+        self.assertGreater(loss, 900.)
+        self.assertAlmostEqual(agent.actor.fc4.bias.grad[3].item(), -2.8, places=4)
+
     def test_delayed_actor_and_all_targets_resume_at_same_td_update(self):
         agent = new_agent()
         start = deepcopy(agent.state_dict())

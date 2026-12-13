@@ -1,6 +1,7 @@
 """Deterministic policy and action-value networks adapted from DDPG with HER.ipynb."""
 
 from copy import deepcopy
+from math import isfinite
 
 import numpy as np
 import torch
@@ -13,6 +14,7 @@ from goal_relabel_trial.reward_rules import OFF_TARGET_RELEASE, RewardWeights
 from goal_relabel_trial.train import ACTION_DIM, ARM_INIT_GAIN, HIDDEN_SIZES, NEUTRAL_MARGIN, STATE_DIM, SpatialInputs
 
 
+DEFAULT_ACTOR_LOGIT_L2 = 1e-3
 OUTPUT_ACTIVATIONS = ("tanh", "softsign")
 DEFAULT_OUTPUT_ACTIVATION = "softsign"
 
@@ -45,7 +47,7 @@ class Actor(nn.Module):
         with torch.no_grad():
             self.fc4.weight[:3].mul_(ARM_INIT_GAIN)
 
-    def forward(self, state, noise=None):
+    def forward(self, state, noise=None, *, return_logits=False):
         if state.shape[-1] != self.encoded_dim:
             raise ValueError(f"Expected {self.encoded_dim} encoded inputs for head_geometry={self.head_geometry}")
         x = F.leaky_relu(self.norm1(self.fc1(self.spatial_inputs(state[..., :STATE_DIM]))))
@@ -61,7 +63,8 @@ class Actor(nn.Module):
         target = neutral + torch.where(command >= 0, command * (high - neutral), command * (neutral - low))
         if noise is not None:
             target = target + 0.5 * span * noise
-        return target.clamp(low, high)
+        action = target.clamp(low, high)
+        return (action, logits) if return_logits else action
 
 
 def load_actor(path, device="cpu"):
@@ -128,7 +131,11 @@ class OUNoise:
 
 class DDPG:
     def __init__(self, device, actor_lr, critic_lr, gamma, tau, *, head_geometry="none",
-                 output_activation=DEFAULT_OUTPUT_ACTIVATION, actor_use_time=False):
+                 output_activation=DEFAULT_OUTPUT_ACTIVATION, actor_use_time=False,
+                 actor_logit_l2=DEFAULT_ACTOR_LOGIT_L2):
+        if not isfinite(actor_logit_l2) or actor_logit_l2 < 0:
+            raise ValueError("actor_logit_l2 must be finite and nonnegative.")
+        self.actor_logit_l2 = actor_logit_l2
         self.device = torch.device(device)
         self.gamma = gamma
         self.tau = tau
@@ -151,6 +158,16 @@ class DDPG:
         actor_loss, critic_loss, _ = self.update_with_td_errors(batch)
         return actor_loss, critic_loss
 
+    def _actor_loss(self, states, importance_weights):
+        # Penalize the raw outputs so the restoring gradient bypasses Softsign or tanh saturation.
+        actions, logits = self.actor(states, return_logits=True)
+        loss = -self.critic(states, actions)
+        if self.actor_logit_l2:
+            loss = loss + self.actor_logit_l2 * logits.square().sum(dim=-1)
+        if importance_weights is not None:
+            loss = loss * importance_weights.reshape_as(loss)
+        return loss.mean()
+
     def update_with_td_errors(self, batch, importance_weights=None):
         """Return pre-update absolute TD errors for refreshing replay priorities."""
         states, actions, rewards, next_states, terminals = batch
@@ -166,7 +183,7 @@ class DDPG:
         self.critic_optimizer.step()
 
         self.critic.requires_grad_(False)
-        actor_loss = -(weights * self.critic(states, self.actor(states))).mean()
+        actor_loss = self._actor_loss(states, importance_weights)
         self.actor_optimizer.zero_grad(set_to_none=True)
         actor_loss.backward()
         self.actor_optimizer.step()

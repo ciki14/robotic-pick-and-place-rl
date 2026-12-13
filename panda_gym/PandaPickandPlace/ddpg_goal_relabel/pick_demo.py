@@ -1,4 +1,4 @@
-"""Scripted tabletop approaches for the real DDPG demonstration collector."""
+"""XYZ guidance for tabletop approaches and historical demonstration controllers."""
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -32,18 +32,28 @@ def scripted_pick_action(obs):
     return np.clip(_PICK.act(obs), low, high)
 
 
-def ready_for_handoff(obs):
-    """Whether open fingers are centered for a side-face pinch. The collector checks contact history."""
+def ready_for_handoff(obs, *, require_open=False):
+    """Check approach geometry. Only historical runs require a specific jaw opening."""
     robot = obs["observation"]
-    if obs["holding"][0] or robot[6] < APPROACH_MIN_OPEN or not _PICK.phase(obs):
+    if obs["holding"][0] or not _PICK.phase(obs) or (require_open and robot[6] < APPROACH_MIN_OPEN):
         return False
     centered, _ = grasp_alignment(robot[:3], obs["gripper_quat"], robot[6], obs["achieved_goal"],
                                   Rotation.from_euler("xyz", robot[10:13]), obs["object_size"])
     return centered
 
 
-def scripted_approach_action(obs):
-    """Open in place, then approach above the cube with open fingers for policy handoff."""
+def scripted_approach_action(obs, policy_action):
+    """Guide only XYZ from reset, preserving the policy's actual exploratory gripper command."""
+    robot = obs["observation"]
+    low, high = bounds_numpy(robot[:3], robot[6])
+    action = policy_action.copy()
+    xyz = 0. if _PICK.phase(obs) else _PICK.act(obs)[:3]
+    action[:3] = np.clip(xyz, low[:3], high[:3])
+    return action
+
+
+def legacy_open_approach_action(obs):
+    """Reproduce the scripted opening sequence when resuming an old run."""
     robot = obs["observation"]
     low, high = bounds_numpy(robot[:3], robot[6])
     command = np.zeros(4, dtype=np.float32)

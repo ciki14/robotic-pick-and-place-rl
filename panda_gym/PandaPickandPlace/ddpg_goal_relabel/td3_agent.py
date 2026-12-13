@@ -6,7 +6,7 @@ from numbers import Integral
 
 import torch
 
-from ddpg_goal_relabel.agent import Critic, DDPG
+from ddpg_goal_relabel.agent import DEFAULT_ACTOR_LOGIT_L2, Critic, DDPG
 from goal_relabel_trial.train import ACTION_DIM
 
 
@@ -15,13 +15,15 @@ class TD3(DDPG):
     OPTIMIZERS = ("actor_optimizer", "critic_optimizer", "critic2_optimizer")
 
     def __init__(self, device, actor_lr, critic_lr, gamma, tau, *, head_geometry="none", policy_delay=2,
-                 target_noise=0.2, noise_clip=0.5, output_activation="softsign", actor_use_time=False):
+                 target_noise=0.2, noise_clip=0.5, output_activation="softsign", actor_use_time=False,
+                 actor_logit_l2=DEFAULT_ACTOR_LOGIT_L2):
         if isinstance(policy_delay, bool) or not isinstance(policy_delay, Integral) or policy_delay < 1:
             raise ValueError("policy_delay must be a positive integer.")
         if not all(isfinite(x) and x >= 0 for x in (target_noise, noise_clip)):
             raise ValueError("target_noise and noise_clip must be finite and nonnegative.")
         super().__init__(device, actor_lr, critic_lr, gamma, tau, head_geometry=head_geometry,
-                         output_activation=output_activation, actor_use_time=actor_use_time)
+                         output_activation=output_activation, actor_use_time=actor_use_time,
+                         actor_logit_l2=actor_logit_l2)
         self.critic2 = Critic().to(self.device)
         self.target_critic2 = deepcopy(self.critic2).eval().requires_grad_(False)
         self.critic2_optimizer = torch.optim.AdamW(self.critic2.parameters(), lr=critic_lr)
@@ -99,10 +101,7 @@ class TD3(DDPG):
 
         self.critic.requires_grad_(False)
         try:
-            q = self.critic(states, self.actor(states))
-            if importance_weights is not None:
-                q = q * importance_weights.reshape_as(q)
-            actor_loss = -q.mean()
+            actor_loss = self._actor_loss(states, importance_weights)
             self.actor_optimizer.zero_grad(set_to_none=True)
             actor_loss.backward()
             self.actor_optimizer.step()

@@ -7,7 +7,9 @@ from unittest.mock import patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ddpg_goal_relabel.pick_demo import APPROACH_MIN_OPEN, ready_for_handoff, scripted_approach_action, scripted_pick_action
+from ddpg_goal_relabel.pick_demo import (
+    APPROACH_MIN_OPEN, legacy_open_approach_action, ready_for_handoff, scripted_approach_action, scripted_pick_action,
+)
 from goal_relabel_trial.action_bounds import bounds_numpy
 from goal_relabel_trial.object_observation import make_env
 from goal_relabel_trial.reward_rules import reward_for_step
@@ -15,7 +17,20 @@ from goal_relabel_trial.train import Scene
 
 
 class PhysicalPickDemoTests(unittest.TestCase):
-    def test_handoff_requires_open_empty_centered_fingers_and_a_graspable_face(self):
+    def test_guidance_preserves_gripper_and_moves_even_with_closed_jaws(self):
+        robot = np.zeros(19, dtype=np.float32)
+        robot[:3] = [.07, .02, .15]
+        cube = np.array([-.05, .02, .02], dtype=np.float32)
+        obs = {"observation": robot, "achieved_goal": cube, "desired_goal": cube}
+        for width, grip in ((0., 0.), (0., .3), (.07, -.3)):
+            robot[6] = width
+            policy = np.array([0., 0., 0., grip], dtype=np.float32)
+            mixed = scripted_approach_action(obs, policy)
+            self.assertLess(mixed[0], 0.)
+            self.assertEqual(mixed[3], policy[3])
+            np.testing.assert_array_equal(policy[:3], np.zeros(3))
+
+    def test_handoff_uses_geometry_regardless_of_gripper_opening(self):
         robot = np.zeros(19, dtype=np.float32)
         cube = np.array([.04, -.03, .02], dtype=np.float32)
         robot[:3], robot[6] = cube, .078
@@ -23,15 +38,19 @@ class PhysicalPickDemoTests(unittest.TestCase):
                "gripper_quat": [1., 0., 0., 0.], "object_size": [.04, .04, .04], "desired_goal": cube}
         self.assertTrue(ready_for_handoff(obs))
         self.assertFalse(ready_for_handoff({**obs, "holding": [True]}))
-        for field, value in ((6, 0.), (6, .074), (0, cube[0] + .0041), (2, cube[2] + .0091), (12, np.pi / 4)):
+        for opening in (0., .074):
+            robot[6] = opening
+            self.assertTrue(ready_for_handoff(obs))
+            self.assertFalse(ready_for_handoff(obs, require_open=True))
+        for field, value in ((0, cube[0] + .0041), (2, cube[2] + .0091), (12, np.pi / 4)):
             with self.subTest(field=field, value=value):
                 other = robot.copy()
                 other[field] = value
                 self.assertFalse(ready_for_handoff({**obs, "observation": other}))
         robot[6] = .08001
-        self.assertEqual(scripted_approach_action(obs)[3], 0.)
+        self.assertEqual(legacy_open_approach_action(obs)[3], 0.)
 
-    def test_live_open_prefix_hands_off_before_any_contact_or_closure(self):
+    def test_legacy_open_prefix_hands_off_before_any_contact_or_closure(self):
         with closing(make_env(episode_horizon=40)) as env:
             for seed in (42, 43, 58, 146, 165, 175):
                 with self.subTest(seed=seed):
@@ -46,11 +65,11 @@ class PhysicalPickDemoTests(unittest.TestCase):
 
                     with patch.object(env.client, "stepSimulation", check_substep):
                         for _ in range(env.episode_horizon):
-                            if ready_for_handoff(obs):
+                            if ready_for_handoff(obs, require_open=True):
                                 break
                             robot = obs["observation"]
                             low, high = bounds_numpy(robot[:3], robot[6])
-                            action = scripted_approach_action(obs)
+                            action = legacy_open_approach_action(obs)
                             self.assertEqual(action.dtype, np.float32)
                             self.assertTrue(np.all(low <= action) and np.all(action <= high))
                             self.assertGreaterEqual(action[3], 0.)

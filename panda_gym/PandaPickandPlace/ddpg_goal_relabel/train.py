@@ -1,4 +1,4 @@
-"""Train Panda with natural resets, open-jaw approach demonstrations and real-carry HER."""
+"""Train Panda with natural resets, XYZ approach demonstrations and real-carry HER."""
 
 import argparse
 import json
@@ -17,9 +17,11 @@ HERE = Path(__file__).resolve().parent
 if str(HERE.parent) not in sys.path:
     sys.path.insert(0, str(HERE.parent))
 
-from ddpg_goal_relabel.agent import DEFAULT_OUTPUT_ACTIVATION, OUTPUT_ACTIVATIONS, DDPG, OUNoise
+from ddpg_goal_relabel.agent import DEFAULT_ACTOR_LOGIT_L2, DEFAULT_OUTPUT_ACTIVATION, OUTPUT_ACTIVATIONS, DDPG, OUNoise
 from ddpg_goal_relabel.hindsight import finish_ddpg_hindsight, pick_jitter_stats, stage_keep_probabilities
-from ddpg_goal_relabel.pick_demo import ready_for_handoff, scripted_approach_action, scripted_pick_action
+from ddpg_goal_relabel.pick_demo import (
+    legacy_open_approach_action, ready_for_handoff, scripted_approach_action, scripted_pick_action,
+)
 from ddpg_goal_relabel.pick_motion import (DEFAULT_JITTER_MAX_NET_RATIO, DEFAULT_JITTER_MIN_EXCURSION,
                                            DEFAULT_JITTER_WINDOW_STEPS)
 from ddpg_goal_relabel.replay import DEFAULT_MAX_HER_FRACTION, ReplayBuffer
@@ -51,7 +53,7 @@ DEFAULTS = {
     "output_activation": DEFAULT_OUTPUT_ACTIVATION,
     "pick_demo_probability": 1.0, "pick_demo_max_grasps": None,
     "aligned_start_probability": 0.5, "aligned_start_anneal_episodes": 500,
-    "aligned_hold_closed_probability": 0.5,  # Per confirmed policy grasp after an approach.
+    "aligned_hold_closed_probability": 0.5,  # Per confirmed assisted policy grasp.
     "synthetic": True, "her_keep_probability": 1.0, "her_generation_episodes": HER_GENERATION_EPISODES,
     "her_pick_keep_probability": 1.0, "her_place_keep_probability": 1.0,
     "her_pick_generation_episodes": None, "her_place_generation_episodes": None,
@@ -63,6 +65,7 @@ DEFAULTS = {
     "steps": MAX_TRAINING_STEPS, "episode_horizon": DEFAULT_EPISODE_HORIZON, "goal_tolerance": 0.01,
     "seed": 42, "batch_size": 128, "buffer_size": 100000,
     "per_alpha": 0.6, "per_beta": 0.4, "per_epsilon": 1e-6,
+    "actor_logit_l2": DEFAULT_ACTOR_LOGIT_L2,
     "actor_lr": 3e-4, "critic_lr": 5e-4, "gamma": 0.99, "tau": 0.005,
     "noise_sigma": 0.2, "noise_theta": 0.15,
     "noise_anneal_steps": min(600_000, MAX_TRAINING_STEPS * 3 // 4),
@@ -75,8 +78,10 @@ DEFAULTS = {
 RLFD_STRATEGY = "rlfd_pick_future_place"
 PICK_HER_STRATEGY = "pick_prefix_future_place"
 ALIGNED_RLFD_STRATEGY = "aligned_rlfd_pick_future_place"
-APPROACH_STRATEGY = "open_approach_policy_grasp_future_place"
-DEFAULT_STRATEGY = APPROACH_STRATEGY
+OPEN_APPROACH_STRATEGY = "open_approach_policy_grasp_future_place"
+XYZ_APPROACH_STRATEGY = "xyz_approach_policy_gripper_future_place"
+APPROACH_STRATEGIES = (OPEN_APPROACH_STRATEGY, XYZ_APPROACH_STRATEGY)
+DEFAULT_STRATEGY = XYZ_APPROACH_STRATEGY
 
 
 def exploration_sigma(args, steps):
@@ -104,7 +109,7 @@ def begin_collection_episode(env, args, run, strategy, *, scene=None, saved_scen
     # Historical RLfD selected demos before reset and forced them onto natural starts.
     historical_demo = strategy == RLFD_STRATEGY and (
         saved_scene.get("start_kind") == "demo" if saved_scene is not None else draw_demo())
-    approach = strategy == APPROACH_STRATEGY
+    approach = strategy in APPROACH_STRATEGIES
     # The approach is executed by env.step, never by installing a pregrasp pose.
     alignment = 0.0 if historical_demo or approach else args.aligned_start_probability
     if scene is None:
@@ -154,15 +159,23 @@ def select_hold_closed(scene, probability):
         probability == 1 or np.random.default_rng([scene.seed, 68412]).random() < probability)
 
 
-def update_assistance(scene, action, obs, info, scripted, hold_probability):
-    """Advance the open approach and latch assistance only on a new, real policy grasp."""
+def update_assistance(scene, action, obs, info, scripted, hold_probability, *, legacy_open=False):
+    """End XYZ guidance on alignment, contact failure or a policy grasp during the approach."""
     if scripted:
-        if info["collision"]:
-            scene.approach_active = False
-        elif not info.get("timeout") and ready_for_handoff(obs):
+        # A policy-controlled gripper can already secure the cube on the last guided step.
+        captured = not legacy_open and info["grasp_event"] and obs["holding"][0]
+        if captured:
             scene.approach_active = False
             scene.handoff_step = scene.demo_steps
-        return
+        elif info["collision"]:
+            scene.approach_active = False
+            return
+        elif not info.get("timeout") and ready_for_handoff(obs, require_open=legacy_open):
+            scene.approach_active = False
+            scene.handoff_step = scene.demo_steps
+            return
+        else:
+            return
     lost = info.get("grip_lost", info["drop_event"])
     if not obs["holding"][0] or lost:
         scene.force_hold_active = False
@@ -207,6 +220,7 @@ def save_checkpoint(path, agent, steps, episodes, args, her_strategy, algorithm=
         "hidden_sizes": HIDDEN_SIZES, "head_geometry": agent.actor.head_geometry, "steps": steps, "episodes": episodes,
         "episode_horizon": args.episode_horizon, "her_strategy": her_strategy,
         "goal_tolerance": args.goal_tolerance,
+        "actor_logit_l2": agent.actor_logit_l2,
         "actor_use_time": agent.actor.actor_use_time,
         "release_penalty_mode": args.release_penalty_mode, "weights": asdict(args.weights),
         "output_activation": agent.actor.output_activation,
@@ -307,15 +321,19 @@ def train(args, *, algorithm="DDPG"):
         from ddpg_goal_relabel.td3_agent import TD3
         agent = TD3(device, args.actor_lr, args.critic_lr, args.gamma, args.tau, head_geometry=args.head_geometry,
                     policy_delay=args.policy_delay, target_noise=args.target_noise, noise_clip=args.noise_clip,
-                    output_activation=args.output_activation, actor_use_time=args.actor_use_time)
+                    output_activation=args.output_activation, actor_use_time=args.actor_use_time,
+                    actor_logit_l2=args.actor_logit_l2)
     else:
         agent = DDPG(device, args.actor_lr, args.critic_lr, args.gamma, args.tau, head_geometry=args.head_geometry,
-                     output_activation=args.output_activation, actor_use_time=args.actor_use_time)
+                     output_activation=args.output_activation, actor_use_time=args.actor_use_time,
+                     actor_logit_l2=args.actor_logit_l2)
     args.weights = RewardWeights(**{f.name: getattr(args, "weight_" + f.name) for f in fields(RewardWeights)})
     env_id = "PandaPickAndPlaceDense-v3" if args.reward == "dense" else "PandaPickAndPlace-v3"
     saved = load_resume(args.out, algorithm) if args.resume else None
     if saved is not None and saved.get("goal_tolerance", 0.05) != args.goal_tolerance:
         raise ValueError("The training checkpoint and config disagree on the placement tolerance.")
+    if saved is not None and saved.get("actor_logit_l2", 0.) != args.actor_logit_l2:
+        raise ValueError("The training checkpoint and config disagree on the actor logit penalty.")
     if saved is not None and saved.get("actor_use_time", True) != args.actor_use_time:
         raise ValueError("The training checkpoint and config disagree on the actor's time input.")
     if saved is not None and saved.get("output_activation", "tanh") != args.output_activation:
@@ -327,8 +345,9 @@ def train(args, *, algorithm="DDPG"):
         # Already applied critic updates stay in the model. Resume future rounds at the next refresh.
         archived_mc = {**archived_mc, "pending": None, "last_step": saved["steps"]}
     her_strategy = saved.get("her_strategy", "legacy") if saved is not None else DEFAULT_STRATEGY
-    approach = her_strategy == APPROACH_STRATEGY
-    if her_strategy not in ("legacy", PICK_HER_STRATEGY, RLFD_STRATEGY, ALIGNED_RLFD_STRATEGY, APPROACH_STRATEGY):
+    approach = her_strategy in APPROACH_STRATEGIES
+    guide_xyz = her_strategy == XYZ_APPROACH_STRATEGY
+    if her_strategy not in ("legacy", PICK_HER_STRATEGY, RLFD_STRATEGY, ALIGNED_RLFD_STRATEGY, *APPROACH_STRATEGIES):
         raise ValueError(f"Unknown DDPG checkpoint HER strategy {her_strategy!r}")
     use_demos = approach or her_strategy in (RLFD_STRATEGY, ALIGNED_RLFD_STRATEGY)
     real_future = her_strategy != "legacy"
@@ -361,8 +380,12 @@ def train(args, *, algorithm="DDPG"):
         config["her_schedule"] = "Only real continuous carries are eligible for future-goal place HER."
         if approach:
             config["training_start"] = "natural_reset"
-            config["pick_demo_eligibility"] = "annealed_open_approach"
-            config["pick_training"] = "RLfD moves open jaws to a pregrasp. The policy controls the first closure."
+            if guide_xyz:
+                config["pick_demo_eligibility"] = "annealed_xyz_approach"
+                config["pick_training"] = "RLfD guides XYZ only. The policy controls the gripper from reset."
+            else:
+                config["pick_demo_eligibility"] = "annealed_open_approach"
+                config["pick_training"] = "RLfD moves open jaws to a pregrasp. The policy controls the first closure."
         else:
             config["pick_demo_eligibility"] = "verified_aligned" if her_strategy == ALIGNED_RLFD_STRATEGY else "natural"
             config["pick_training"] = f"Real transitions from policy actions and scripted grasps, using the {algorithm} objective."
@@ -453,6 +476,7 @@ def train(args, *, algorithm="DDPG"):
                 save_resume(args.out, algorithm, {
                     "steps": run.steps, "progress": asdict(run), "scene": scene_state(scene),
                     "recent_episodes": recent.snapshot(),
+                    "actor_logit_l2": args.actor_logit_l2,
                     "actor_use_time": args.actor_use_time, "goal_tolerance": args.goal_tolerance,
                     "agent": (agent.state_dict() if algorithm == "TD3" else
                               {name: getattr(agent, name).state_dict() for name in TRAINING_COMPONENTS}),
@@ -492,12 +516,17 @@ def train(args, *, algorithm="DDPG"):
                     before = donor_frame(env, scene.obs)
                 state = encode(scene.obs, head_geometry=args.head_geometry)
                 scripted = scene.approach_active if approach else scene.pick_demo_selected and not scene.demo_grasped
-                if scripted:
-                    action = scripted_approach_action(scene.obs) if approach else scripted_pick_action(scene.obs)
+                if scripted and not guide_xyz:
+                    # Historical full-action scripts consumed no policy noise.
+                    action = legacy_open_approach_action(scene.obs) if approach else scripted_pick_action(scene.obs)
                     forced = False
                 else:
                     exploration = noise.scaled_sample(exploration_sigma(args, run.steps))
-                    action, forced = collection_action(scene, agent.act(state, exploration))
+                    policy_action = agent.act(state, exploration)
+                    if scripted:
+                        action, forced = scripted_approach_action(scene.obs, policy_action), False
+                    else:
+                        action, forced = collection_action(scene, policy_action)
                 obs, reward, terminated, truncated, info = env.step(action)
                 if scripted:
                     run.pick_demo_attempts += int(scene.demo_steps == 0)
@@ -515,7 +544,8 @@ def train(args, *, algorithm="DDPG"):
                     last_frame = time.monotonic()
                 grasp_success = scene.record_events(obs, info)
                 if approach:
-                    update_assistance(scene, action, obs, info, scripted, args.aligned_hold_closed_probability)
+                    update_assistance(scene, action, obs, info, scripted, args.aligned_hold_closed_probability,
+                                      legacy_open=not guide_xyz)
                     if scripted and scene.handoff_step is not None:
                         run.approach_handoffs += 1
                 run.grasp_events += int(info["grasp_event"])
@@ -658,7 +688,7 @@ def main(argv=None, *, algorithm="DDPG"):
     parser = argparse.ArgumentParser(description=f"Train Panda {algorithm} with physical pick demonstrations and HER.")
     parser.add_argument("--reward", choices=("sparse", "dense"))
     parser.add_argument("--aligned-start-probability", type=float,
-                        help="Initial probability of a physical open-jaw approach from natural reset.")
+                        help="Initial probability of XYZ-only guidance from natural reset.")
     parser.add_argument("--aligned-start-anneal-episodes", type=int,
                         help="Completed real episodes until approach assistance falls to zero. 0 disables it.")
     parser.add_argument("--pick-demo-probability", type=float,
@@ -666,7 +696,7 @@ def main(argv=None, *, algorithm="DDPG"):
     parser.add_argument("--pick-demo-max-grasps", type=int,
                         help="Optional cap on assisted episodes with a confirmed policy grasp. 0 disables assistance.")
     parser.add_argument("--aligned-hold-closed-probability", type=float,
-                        help="Chance per physical policy grasp after handoff to keep closing until release.")
+                        help="Chance per confirmed policy grasp in an assisted approach or after handoff to keep closing.")
     parser.add_argument("--protect-her-buffer", "--protect-her", action=argparse.BooleanOptionalAction,
                         help="Require a new verified HER path or real grasp to evict a HER path at capacity.")
     parser.add_argument("--protect-demo-buffer", action=argparse.BooleanOptionalAction,
@@ -710,6 +740,8 @@ def main(argv=None, *, algorithm="DDPG"):
     parser.add_argument("--per-beta", type=float, help="Fixed exponent for PER importance weights.")
     parser.add_argument("--per-epsilon", type=float, help="Positive offset added to absolute TD error.")
     parser.add_argument("--actor-lr", type=float)
+    parser.add_argument("--actor-logit-l2", type=float,
+                        help="Penalty on the sum of squared pre-activation actor outputs. Set to 0 to disable.")
     parser.add_argument("--critic-lr", type=float)
     parser.add_argument("--gamma", type=float)
     parser.add_argument("--tau", type=float)
@@ -773,6 +805,8 @@ def main(argv=None, *, algorithm="DDPG"):
         parser.error("Use probabilities and gamma in [0, 1], and tau in (0, 1].")
     if not all(math.isfinite(x) and x > 0 for x in (args.actor_lr, args.critic_lr)):
         parser.error("Use finite positive learning rates.")
+    if not math.isfinite(args.actor_logit_l2) or args.actor_logit_l2 < 0:
+        parser.error("--actor-logit-l2 must be finite and nonnegative.")
     if args.noise_sigma_end is None:
         args.noise_sigma_end = min(DEFAULT_NOISE_SIGMA_END, args.noise_sigma)
     if not 0 <= args.noise_sigma_end <= args.noise_sigma < math.inf or not 0 <= args.noise_theta < 2:
