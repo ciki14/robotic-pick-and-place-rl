@@ -70,4 +70,4 @@ python -m unittest discover -s panda_gym/PandaPickandPlace/ddpg_goal_relabel
 
 ## Earlier work and history
 
-[Early practice](early-practice/) collects my earlier implementations for CartPole, MountainCar and PandaReach. The Git history preserves selected changes from the original development branches, including experiments with replay, grasp detection and critic updates. The public history filters out unrelated files, notebook output and local training artifacts. The two experiment branches are combined here for comparison.
+[Early practice](early-practice/) collects my earlier implementations for CartPole, MountainCar, LunarLander and PandaReach. The Git history preserves selected changes from the original development branches, including experiments with replay, grasp detection and critic updates. The public history filters out unrelated files, notebook output and local training artifacts. The two experiment branches are combined here for comparison.

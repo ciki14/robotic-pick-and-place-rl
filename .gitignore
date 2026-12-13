@@ -15,3 +15,6 @@ runs/
 /rollout.gif
 /early-practice/**/data/
 /early-practice/**/models/
+!/early-practice/lunar-lander/ppo-continuous/models/
+!/early-practice/lunar-lander/ppo-continuous/models/policy_model.pth
+!/early-practice/lunar-lander/ppo-continuous/models/value_model.pth
