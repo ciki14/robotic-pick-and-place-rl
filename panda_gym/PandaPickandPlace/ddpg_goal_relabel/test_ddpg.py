@@ -15,6 +15,7 @@ sys.path.insert(0, str(TASK_DIR))
 
 from ddpg_goal_relabel.agent import Actor, DDPG, OUNoise, load_actor
 from ddpg_goal_relabel.replay import ReplayBuffer
+from ddpg_goal_relabel.td3_agent import TD3
 from ddpg_goal_relabel.train import main
 from goal_relabel_trial.action_bounds import action_bounds
 from goal_relabel_trial.synthetic import SyntheticTransition
@@ -39,6 +40,12 @@ def grasp_path(last_event):
 
 
 class ActorRegularizationTests(unittest.TestCase):
+    def test_ddpg_and_td3_disable_output_penalty_by_default(self):
+        for algorithm in (DDPG, TD3):
+            with self.subTest(algorithm=algorithm.__name__):
+                agent = algorithm("cpu", .001, .001, .99, .005)
+                self.assertEqual(agent.actor_logit_l2, 0.)
+
     def test_penalty_applies_before_activation_and_uses_replay_weights(self):
         states = torch.zeros(2, STATE_DIM)
         weights = torch.tensor([1., .25])

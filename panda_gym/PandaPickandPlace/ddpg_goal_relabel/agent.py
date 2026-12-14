@@ -14,7 +14,7 @@ from goal_relabel_trial.reward_rules import OFF_TARGET_RELEASE, RewardWeights
 from goal_relabel_trial.train import ACTION_DIM, ARM_INIT_GAIN, HIDDEN_SIZES, NEUTRAL_MARGIN, STATE_DIM, SpatialInputs
 
 
-DEFAULT_ACTOR_LOGIT_L2 = 1e-3
+DEFAULT_ACTOR_LOGIT_L2 = 0.0
 OUTPUT_ACTIVATIONS = ("tanh", "softsign")
 DEFAULT_OUTPUT_ACTIVATION = "softsign"
 
