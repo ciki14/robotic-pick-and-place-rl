@@ -12,6 +12,7 @@ runs/
 .pytest_cache/
 .DS_Store
 !demo/td3-470k-actor.pt
+!demo/td3-770k-actor.pt
 /rollout.gif
 /early-practice/**/data/
 /early-practice/**/models/
