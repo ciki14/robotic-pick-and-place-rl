@@ -49,6 +49,8 @@ class PhysicalPickDemoTests(unittest.TestCase):
                 self.assertFalse(ready_for_handoff({**obs, "observation": other}))
         robot[6] = .08001
         self.assertEqual(legacy_open_approach_action(obs)[3], 0.)
+        close = np.array([0., 0., 0., -.4], dtype=np.float32)
+        self.assertEqual(scripted_approach_action(obs, close, force_open=True)[3], 0.)
 
     def test_legacy_open_prefix_hands_off_before_any_contact_or_closure(self):
         with closing(make_env(episode_horizon=40)) as env:

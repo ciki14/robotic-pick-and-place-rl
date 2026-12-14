@@ -1,4 +1,4 @@
-"""XYZ guidance for tabletop approaches and historical demonstration controllers."""
+"""Tabletop approach guidance and historical demonstration controllers."""
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -8,6 +8,7 @@ from goal_relabel_trial.reward_rules import grasp_alignment
 from optimized.teacher import Teacher
 
 
+DEFAULT_RLFD_OPEN_RADIUS = 0.12  # Wrist-to-cube distance in metres.
 APPROACH_OPEN_TARGET = 0.078  # Total jaw aperture in metres, 2 mm below the mechanical stop.
 APPROACH_MIN_OPEN = 0.075
 
@@ -33,7 +34,7 @@ def scripted_pick_action(obs):
 
 
 def ready_for_handoff(obs, *, require_open=False):
-    """Check approach geometry. Only historical runs require a specific jaw opening."""
+    """Check alignment and, for open-jaw approaches, the measured aperture."""
     robot = obs["observation"]
     if obs["holding"][0] or not _PICK.phase(obs) or (require_open and robot[6] < APPROACH_MIN_OPEN):
         return False
@@ -42,13 +43,16 @@ def ready_for_handoff(obs, *, require_open=False):
     return centered
 
 
-def scripted_approach_action(obs, policy_action):
-    """Guide only XYZ from reset, preserving the policy's actual exploratory gripper command."""
+def scripted_approach_action(obs, policy_action, *, force_open=False):
+    """Guide XYZ and optionally open the fingers while the wrist is still moving."""
     robot = obs["observation"]
     low, high = bounds_numpy(robot[:3], robot[6])
     action = policy_action.copy()
     xyz = 0. if _PICK.phase(obs) else _PICK.act(obs)[:3]
     action[:3] = np.clip(xyz, low[:3], high[:3])
+    if force_open:
+        # Never turn a slight joint overtravel into a closing command.
+        action[3] = max(0., high[3])
     return action
 
 

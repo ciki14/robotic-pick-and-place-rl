@@ -60,7 +60,7 @@ def parse_run_args(parser, argv, algorithm):
                             ("her_pick_keep_probability", 1.0), ("her_place_keep_probability", 1.0),
                             ("her_pick_generation_episodes", None), ("her_place_generation_episodes", None),
                             ("her_pick_filter_jitter", False), ("output_activation", "tanh"), ("mc", True),
-                            ("pick_demo_probability", 0.0),
+                            ("rlfd_open_radius", 0.0), ("pick_demo_probability", 0.0),
                             ("pick_demo_max_grasps", 0)):
         if name in vars(args) and name not in config:
             saved[name] = old_value

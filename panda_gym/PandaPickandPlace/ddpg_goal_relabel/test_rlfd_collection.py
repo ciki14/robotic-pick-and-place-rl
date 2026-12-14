@@ -11,9 +11,9 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ddpg_goal_relabel.agent import DDPG
-from ddpg_goal_relabel.pick_demo import ready_for_handoff, scripted_approach_action
+from ddpg_goal_relabel.pick_demo import DEFAULT_RLFD_OPEN_RADIUS, ready_for_handoff, scripted_approach_action
 from ddpg_goal_relabel.train import OPEN_APPROACH_STRATEGY, RLFD_STRATEGY, XYZ_APPROACH_STRATEGY, main
-from goal_relabel_trial.action_bounds import action_bounds
+from goal_relabel_trial.action_bounds import action_bounds, bounds_numpy
 from goal_relabel_trial.object_observation import make_env
 from goal_relabel_trial.reward_rules import RewardWeights, reward_for_step
 from goal_relabel_trial.synthetic import GOAL_RADIUS
@@ -98,6 +98,27 @@ class RLfDCollectionTests(unittest.TestCase):
         self.assertGreater(np.linalg.norm(actual[0, :3]), 0.)
         self.assertFalse(snapshot["scene"]["force_hold_active"])
 
+    def test_pre_radius_xyz_resume_keeps_policy_jaw_commands_near_the_cube(self):
+        def close(agent, state, noise):
+            low, _ = action_bounds(torch.from_numpy(state))
+            return np.array([0., 0., 0., float(low[3])], dtype=np.float32)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(DDPG, "act", close):
+            path = Path(tmp)
+            saved = collect(path, 1, 24, 1., "--aligned-start-probability", "1", "--rlfd-open-radius", "0")
+            config = json.loads((path / "config.json").read_text())
+            del config["rlfd_open_radius"], saved["rlfd_open_radius"], saved["scene"]["demo_open_steps"]
+            (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+            save_resume(path, "DDPG", saved)
+            main(["--resume", str(path), "--steps", "4"])
+            result = load_resume(path, "DDPG")
+        self.assertEqual(result["rlfd_open_radius"], 0.)
+        self.assertEqual(result["scene"]["demo_open_steps"], 0)
+        states, actions = result["replay"]["columns"][:2]
+        self.assertLess(np.linalg.norm(states[-1, :3] - states[-1, 7:10]), DEFAULT_RLFD_OPEN_RADIUS / 10)
+        low, _ = action_bounds(torch.from_numpy(states))
+        np.testing.assert_array_equal(actions[:, 3], low[:, 3].numpy())
+
     def test_legacy_resume_mid_demo_matches_uninterrupted_collection_and_updates(self):
         with tempfile.TemporaryDirectory() as tmp:
             full, split = Path(tmp) / "full", Path(tmp) / "split"
@@ -174,11 +195,9 @@ class RLfDCollectionTests(unittest.TestCase):
         def lift(agent, state, noise):
             policy_states.append(state.copy())
             low, high = action_bounds(torch.from_numpy(state))
-            # Choose the jaw action from reset, close at alignment, then carry and release.
-            gap = state[:3] - state[7:10]
-            centered = np.linalg.norm(gap[:2]) <= .0004 and abs(gap[2]) < .0009
+            # Try to close even during guidance, then carry and release.
             release = state[26] >= (horizon - 1) / horizon - 1e-6
-            gripper = low[3] if (centered or state[22]) and not release else high[3]
+            gripper = high[3] if release else low[3]
             dz = min(.30, float(high[2])) if state[22] else 0.
             command = np.array([0., 0., dz, float(gripper)], dtype=np.float32)
             policy_commands.append(command.copy())
@@ -228,9 +247,13 @@ class RLfDCollectionTests(unittest.TestCase):
         np.testing.assert_array_equal(replay["demo_slots"], replay["real_fifo"][:handoff_step])
         states, actions, rewards, next_states, terminals = replay["columns"]
         np.testing.assert_array_equal(policy_states, states[real])
-        np.testing.assert_array_equal(np.array(policy_commands)[:, 3], actions[real, 3])
+        first_open = handoff_step - row["demo_open_steps"]
+        self.assertGreater(first_open, 0)
+        self.assertLess(first_open, handoff_step)
+        np.testing.assert_array_equal(np.array(policy_commands)[:first_open, 3], actions[real[:first_open], 3])
+        self.assertGreater(actions[real[first_open], 3], 0.)
+        self.assertTrue(np.all(actions[real[first_open:handoff_step], 3] >= 0))
         np.testing.assert_array_equal(policy_commands[handoff_step:], actions[real[handoff_step:]])
-        self.assertTrue(np.all(actions[real[:handoff_step], 3] >= 0))
         self.assertLess(actions[real[handoff_step], 3], 0.)
         self.assertGreater(actions[real[horizon - 1], 3], 0.)
         her_slots, = replay["her_fifo"]
@@ -247,9 +270,17 @@ class RLfDCollectionTests(unittest.TestCase):
                 state = encode(obs, head_geometry="both")
                 np.testing.assert_array_equal(states[i], state)
                 if step <= handoff_step:
-                    np.testing.assert_array_equal(actions[i], scripted_approach_action(obs, policy_commands[step - 1]))
+                    robot = obs["observation"]
+                    if step <= first_open + 1:
+                        distance = np.linalg.norm(robot[:3] - obs["achieved_goal"])
+                        self.assertEqual(distance <= DEFAULT_RLFD_OPEN_RADIUS, step == first_open + 1)
+                    expected = scripted_approach_action(obs, policy_commands[step - 1])
+                    if step > first_open:
+                        _, upper = bounds_numpy(robot[:3], robot[6])
+                        expected[3] = max(0., upper[3])
+                    np.testing.assert_array_equal(actions[i], expected)
                 if step == grasp_step:
-                    self.assertTrue(ready_for_handoff(obs))
+                    self.assertTrue(ready_for_handoff(obs, require_open=True))
                 after, reward, terminated, truncated, info = env.step(actions[i])
                 np.testing.assert_array_equal(next_states[i], encode(after, head_geometry="both"))
                 self.assertEqual(rewards[i], np.float32(reward))

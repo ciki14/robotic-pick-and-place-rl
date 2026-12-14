@@ -20,7 +20,8 @@ if str(HERE.parent) not in sys.path:
 from ddpg_goal_relabel.agent import DEFAULT_ACTOR_LOGIT_L2, DEFAULT_OUTPUT_ACTIVATION, OUTPUT_ACTIVATIONS, DDPG, OUNoise
 from ddpg_goal_relabel.hindsight import finish_ddpg_hindsight, pick_jitter_stats, stage_keep_probabilities
 from ddpg_goal_relabel.pick_demo import (
-    legacy_open_approach_action, ready_for_handoff, scripted_approach_action, scripted_pick_action,
+    DEFAULT_RLFD_OPEN_RADIUS, legacy_open_approach_action, ready_for_handoff,
+    scripted_approach_action, scripted_pick_action,
 )
 from ddpg_goal_relabel.pick_motion import (DEFAULT_JITTER_MAX_NET_RATIO, DEFAULT_JITTER_MIN_EXCURSION,
                                            DEFAULT_JITTER_WINDOW_STEPS)
@@ -53,6 +54,7 @@ DEFAULTS = {
     "output_activation": DEFAULT_OUTPUT_ACTIVATION,
     "pick_demo_probability": 1.0, "pick_demo_max_grasps": None,
     "aligned_start_probability": 0.5, "aligned_start_anneal_episodes": 500,
+    "rlfd_open_radius": DEFAULT_RLFD_OPEN_RADIUS,
     "aligned_hold_closed_probability": 0.5,  # Per confirmed assisted policy grasp.
     "synthetic": True, "her_keep_probability": 1.0, "her_generation_episodes": HER_GENERATION_EPISODES,
     "her_pick_keep_probability": 1.0, "her_place_keep_probability": 1.0,
@@ -120,6 +122,7 @@ def begin_collection_episode(env, args, run, strategy, *, scene=None, saved_scen
         scene.reset(completed_episodes=run.episodes)
     scene.demo_grasped = False
     scene.demo_steps = 0
+    scene.demo_open_steps = 0
     if historical_demo:
         scene.start_kind = "demo"
     if saved_scene is not None:
@@ -159,7 +162,16 @@ def select_hold_closed(scene, probability):
         probability == 1 or np.random.default_rng([scene.seed, 68412]).random() < probability)
 
 
-def update_assistance(scene, action, obs, info, scripted, hold_probability, *, legacy_open=False):
+def guide_approach(scene, policy_action, open_radius):
+    """Keep opening from first entry into the radius until guidance ends."""
+    obs = scene.obs
+    if open_radius > 0 and (scene.demo_open_steps or
+                            np.linalg.norm(obs["observation"][:3] - obs["achieved_goal"]) <= open_radius):
+        scene.demo_open_steps += 1
+    return scripted_approach_action(obs, policy_action, force_open=scene.demo_open_steps > 0)
+
+
+def update_assistance(scene, action, obs, info, scripted, hold_probability, *, legacy_open=False, require_open=False):
     """End XYZ guidance on alignment, contact failure or a policy grasp during the approach."""
     if scripted:
         # A policy-controlled gripper can already secure the cube on the last guided step.
@@ -170,7 +182,7 @@ def update_assistance(scene, action, obs, info, scripted, hold_probability, *, l
         elif info["collision"]:
             scene.approach_active = False
             return
-        elif not info.get("timeout") and ready_for_handoff(obs, require_open=legacy_open):
+        elif not info.get("timeout") and ready_for_handoff(obs, require_open=legacy_open or require_open):
             scene.approach_active = False
             scene.handoff_step = scene.demo_steps
             return
@@ -334,6 +346,8 @@ def train(args, *, algorithm="DDPG"):
         raise ValueError("The training checkpoint and config disagree on the placement tolerance.")
     if saved is not None and saved.get("actor_logit_l2", 0.) != args.actor_logit_l2:
         raise ValueError("The training checkpoint and config disagree on the actor logit penalty.")
+    if saved is not None and saved.get("rlfd_open_radius", 0.) != args.rlfd_open_radius:
+        raise ValueError("The training checkpoint and config disagree on the RLfD opening radius.")
     if saved is not None and saved.get("actor_use_time", True) != args.actor_use_time:
         raise ValueError("The training checkpoint and config disagree on the actor's time input.")
     if saved is not None and saved.get("output_activation", "tanh") != args.output_activation:
@@ -380,7 +394,11 @@ def train(args, *, algorithm="DDPG"):
         config["her_schedule"] = "Only real continuous carries are eligible for future-goal place HER."
         if approach:
             config["training_start"] = "natural_reset"
-            if guide_xyz:
+            if guide_xyz and args.rlfd_open_radius > 0:
+                config["pick_demo_eligibility"] = "annealed_xyz_approach_near_open"
+                config["pick_training"] = ("RLfD guides XYZ, opens the gripper near the cube and hands control "
+                                           "back to the policy when aligned and open.")
+            elif guide_xyz:
                 config["pick_demo_eligibility"] = "annealed_xyz_approach"
                 config["pick_training"] = "RLfD guides XYZ only. The policy controls the gripper from reset."
             else:
@@ -477,6 +495,7 @@ def train(args, *, algorithm="DDPG"):
                     "steps": run.steps, "progress": asdict(run), "scene": scene_state(scene),
                     "recent_episodes": recent.snapshot(),
                     "actor_logit_l2": args.actor_logit_l2,
+                    "rlfd_open_radius": args.rlfd_open_radius,
                     "actor_use_time": args.actor_use_time, "goal_tolerance": args.goal_tolerance,
                     "agent": (agent.state_dict() if algorithm == "TD3" else
                               {name: getattr(agent, name).state_dict() for name in TRAINING_COMPONENTS}),
@@ -524,7 +543,7 @@ def train(args, *, algorithm="DDPG"):
                     exploration = noise.scaled_sample(exploration_sigma(args, run.steps))
                     policy_action = agent.act(state, exploration)
                     if scripted:
-                        action, forced = scripted_approach_action(scene.obs, policy_action), False
+                        action, forced = guide_approach(scene, policy_action, args.rlfd_open_radius), False
                     else:
                         action, forced = collection_action(scene, policy_action)
                 obs, reward, terminated, truncated, info = env.step(action)
@@ -545,7 +564,7 @@ def train(args, *, algorithm="DDPG"):
                 grasp_success = scene.record_events(obs, info)
                 if approach:
                     update_assistance(scene, action, obs, info, scripted, args.aligned_hold_closed_probability,
-                                      legacy_open=not guide_xyz)
+                                      legacy_open=not guide_xyz, require_open=args.rlfd_open_radius > 0)
                     if scripted and scene.handoff_step is not None:
                         run.approach_handoffs += 1
                 run.grasp_events += int(info["grasp_event"])
@@ -642,6 +661,7 @@ def train(args, *, algorithm="DDPG"):
                     row.update({f"episode_{name}": row[name] - previous for name, previous in before_future.items()})
                     if approach:
                         row["handoff_step"] = scene.handoff_step
+                        row["demo_open_steps"] = scene.demo_open_steps
                     row["episode_group"] = count_episode(run.group_totals, row)
                     recent.add(events["grasped"], events["placed"], row["episode_group"] == "natural")
                     row["recent_100"] = recent.summary()
@@ -688,7 +708,10 @@ def main(argv=None, *, algorithm="DDPG"):
     parser = argparse.ArgumentParser(description=f"Train Panda {algorithm} with physical pick demonstrations and HER.")
     parser.add_argument("--reward", choices=("sparse", "dense"))
     parser.add_argument("--aligned-start-probability", type=float,
-                        help="Initial probability of XYZ-only guidance from natural reset.")
+                        help="Initial probability of a guided approach from natural reset.")
+    parser.add_argument("--rlfd-open-radius", type=float,
+                        help="Open during a guided approach within this 3D distance in metres. "
+                             "Use 0 for XYZ-only guidance (default: %(default)s m).")
     parser.add_argument("--aligned-start-anneal-episodes", type=int,
                         help="Completed real episodes until approach assistance falls to zero. 0 disables it.")
     parser.add_argument("--pick-demo-probability", type=float,
@@ -780,6 +803,9 @@ def main(argv=None, *, algorithm="DDPG"):
     if (not 0 <= args.aligned_start_probability <= 1 or not 0 <= args.aligned_hold_closed_probability <= 1
             or args.aligned_start_anneal_episodes < 0):
         parser.error("Use aligned-start and hold-closed probabilities in [0, 1] and a nonnegative annealing interval.")
+    # The alignment region extends just under 1 cm from the cube center.
+    if args.rlfd_open_radius != 0 and not 0.01 <= args.rlfd_open_radius < math.inf:
+        parser.error("--rlfd-open-radius must be 0 or a finite distance of at least 0.01 m.")
     if not 0 < args.goal_tolerance < math.inf:
         parser.error("--goal-tolerance must be a positive finite distance in metres.")
     if not args.device.startswith("cuda"):
